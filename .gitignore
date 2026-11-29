@@ -1,0 +1,11 @@
+/build/
+/build-local/
+/cmake-build-*/
+*.o
+*.obj
+*.exe
+*.pyc
+__pycache__/
+tree.txt
+ir.txt
+*.s

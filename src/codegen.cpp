@@ -1,0 +1,342 @@
+#include "codegen.h"
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <map>
+#include <set>
+#include <regex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace toyir {
+namespace {
+std::vector<std::string> words(const std::string& text) {
+    std::string normalized = text;
+    for (char& c : normalized) {
+        if (c == ',' || c == '(' || c == ')') c = ' ';
+    }
+    std::istringstream input(normalized);
+    std::vector<std::string> result;
+    std::string word;
+    while (input >> word) result.push_back(word);
+    return result;
+}
+
+class Backend {
+    std::ostringstream output;
+    std::map<std::string, int> slots;
+    std::set<std::string> addresses;
+    std::set<std::string> labels;
+    struct PhiCopy {
+        std::string source;
+        std::string destination;
+        int temporary;
+    };
+    struct Edge {
+        std::string predecessor;
+        std::string destination;
+        std::string label;
+        std::vector<PhiCopy> copies;
+    };
+    std::map<std::pair<std::string, std::string>, Edge> phi_edges;
+    std::string current_block;
+    std::string function_name;
+    std::string epilogue;
+    int frame_size = 0;
+    int next_slot = 0;
+
+    void line(const std::string& text) { output << "    " << text << '\n'; }
+    static bool immediateFits(int offset) { return offset >= -2048 && offset <= 2047; }
+    static int align16(int n) { return (n + 15) / 16 * 16; }
+    void allocate(const std::string& name) {
+        if (name.empty() || name[0] != '%') throw std::runtime_error("invalid value name: " + name);
+        if (!slots.emplace(name, next_slot).second) throw std::runtime_error("duplicate value: " + name);
+        next_slot += 8;
+    }
+    int slot(const std::string& name) const {
+        auto found = slots.find(name);
+        if (found == slots.end()) throw std::runtime_error("unknown value: " + name);
+        return found->second;
+    }
+    void adjustSp(int amount) {
+        if (!amount) return;
+        if (immediateFits(amount)) line("addi sp, sp, " + std::to_string(amount));
+        else {
+            line("li t6, " + std::to_string(amount));
+            line("add sp, sp, t6");
+        }
+    }
+    void memory(const std::string& op, const std::string& reg,
+                int offset, const std::string& base) {
+        if (immediateFits(offset)) {
+            line(op + " " + reg + ", " + std::to_string(offset) + "(" + base + ")");
+        } else {
+            line("li t6, " + std::to_string(offset));
+            line("add t6, " + base + ", t6");
+            line(op + " " + reg + ", 0(t6)");
+        }
+    }
+    void loadValue(const std::string& value, const std::string& reg) {
+        if (!value.empty() && value[0] == '%') {
+            if (addresses.count(value)) throw std::runtime_error("address used as integer: " + value);
+            memory("lw", reg, slot(value), "s0");
+        } else {
+            if (value.empty()) throw std::runtime_error("empty integer operand");
+            size_t consumed = 0;
+            try { std::stoll(value, &consumed, 10); }
+            catch (const std::exception&) { throw std::runtime_error("invalid integer: " + value); }
+            if (consumed != value.size()) throw std::runtime_error("invalid integer: " + value);
+            line("li " + reg + ", " + value);
+            line("addiw " + reg + ", " + reg + ", 0");
+        }
+    }
+    void saveValue(const std::string& value, const std::string& reg) {
+        if (addresses.count(value)) throw std::runtime_error("cannot overwrite address: " + value);
+        memory("sw", reg, slot(value), "s0");
+    }
+    int addressSlot(const std::string& value) const {
+        if (!addresses.count(value)) throw std::runtime_error("unknown local address: " + value);
+        return slot(value);
+    }
+    std::string target(const std::string& value) const {
+        if (value.empty() || value[0] != '%' || !labels.count(value.substr(1)))
+            throw std::runtime_error("unknown branch target: " + value);
+        const auto edge = phi_edges.find({current_block, value.substr(1)});
+        if (edge != phi_edges.end()) return edge->second.label;
+        return ".L" + function_name + "_" + value.substr(1);
+    }
+    void call(const Instruction& ins, const std::vector<std::string>& v) {
+        if (v.size() < 3 || (v[1] != "i32" && v[1] != "void") ||
+            v[2].empty() || v[2][0] != '@' || (v.size() - 3) % 2 != 0)
+            throw std::runtime_error("invalid call: " + ins.opcode);
+        if ((v[1] == "void") != ins.result.empty())
+            throw std::runtime_error("call result does not match return type: " + ins.opcode);
+        std::vector<std::string> args;
+        for (size_t i = 3; i < v.size(); i += 2) {
+            if (v[i] != "i32") throw std::runtime_error("unsupported call argument: " + v[i]);
+            args.push_back(v[i + 1]);
+        }
+        const int stack_bytes = align16(static_cast<int>(args.size() > 8 ? args.size() - 8 : 0) * 8);
+        adjustSp(-stack_bytes);
+        for (size_t i = 8; i < args.size(); ++i) {
+            loadValue(args[i], "t0");
+            memory("sd", "t0", static_cast<int>((i - 8) * 8), "sp");
+        }
+        for (size_t i = 0; i < args.size() && i < 8; ++i) {
+            loadValue(args[i], "a" + std::to_string(i));
+        }
+        line("call " + v[2].substr(1));
+        adjustSp(stack_bytes);
+        if (!ins.result.empty()) saveValue(ins.result, "a0");
+    }
+    void instruction(const Instruction& ins) {
+        const auto v = words(ins.opcode);
+        if (v.empty()) throw std::runtime_error("empty instruction");
+        const std::string& op = v[0];
+        if (op == "phi") return; // Copies are emitted on each incoming edge.
+        if (op == "alloca" && v.size() == 2 && v[1] == "i32") return;
+        if (op == "store" && v.size() == 5 && v[1] == "i32" && v[3] == "ptr") {
+            loadValue(v[2], "t0");
+            memory("sw", "t0", addressSlot(v[4]), "s0");
+            return;
+        }
+        if (op == "load" && v.size() == 4 && v[1] == "i32" && v[2] == "ptr") {
+            memory("lw", "t0", addressSlot(v[3]), "s0");
+            saveValue(ins.result, "t0");
+            return;
+        }
+        if (op == "ret" && v.size() == 2 && v[1] == "void") {
+            line("j " + epilogue);
+            return;
+        }
+        if (op == "ret" && v.size() == 3 && v[1] == "i32") {
+            loadValue(v[2], "a0");
+            line("j " + epilogue);
+            return;
+        }
+        if (op == "br" && v.size() == 3 && v[1] == "label") {
+            line("j " + target(v[2]));
+            return;
+        }
+        if (op == "br" && v.size() == 7 && v[1] == "i1" &&
+            v[3] == "label" && v[5] == "label") {
+            loadValue(v[2], "t0");
+            line("bnez t0, " + target(v[4]));
+            line("j " + target(v[6]));
+            return;
+        }
+        if (op == "call") { call(ins, v); return; }
+        if (op == "zext" && v.size() == 5 && v[1] == "i1" &&
+            v[3] == "to" && v[4] == "i32") {
+            loadValue(v[2], "t0");
+            saveValue(ins.result, "t0");
+            return;
+        }
+        if (op == "icmp" && v.size() == 5 && v[2] == "i32") {
+            loadValue(v[3], "t0");
+            loadValue(v[4], "t1");
+            const auto& cmp = v[1];
+            if (cmp == "eq" || cmp == "ne") {
+                line("xor t2, t0, t1");
+                line(std::string(cmp == "eq" ? "seqz" : "snez") + " t2, t2");
+            } else if (cmp == "slt") line("slt t2, t0, t1");
+            else if (cmp == "sgt") line("slt t2, t1, t0");
+            else if (cmp == "sle") { line("slt t2, t1, t0"); line("xori t2, t2, 1"); }
+            else if (cmp == "sge") { line("slt t2, t0, t1"); line("xori t2, t2, 1"); }
+            else throw std::runtime_error("unsupported comparison: " + cmp);
+            saveValue(ins.result, "t2");
+            return;
+        }
+        static const std::map<std::string, std::string> binary = {
+            {"add", "addw"}, {"sub", "subw"}, {"mul", "mulw"},
+            {"sdiv", "divw"}, {"srem", "remw"}, {"and", "and"},
+            {"or", "or"}, {"xor", "xor"}, {"shl", "sllw"}, {"lshr", "srlw"}
+        };
+        auto operation = binary.find(op);
+        if (operation != binary.end() && v.size() == 4 && v[1] == "i32") {
+            loadValue(v[2], "t0");
+            loadValue(v[3], "t1");
+            line(operation->second + " t2, t0, t1");
+            saveValue(ins.result, "t2");
+            return;
+        }
+        throw std::runtime_error("unsupported IR instruction in " + function_name + ": " + ins.opcode);
+    }
+    void function(const FunctionIR& fn) {
+        function_name = fn.name;
+        epilogue = ".L" + fn.name + "_epilogue";
+        slots.clear(); addresses.clear(); labels.clear(); phi_edges.clear(); next_slot = 0;
+        for (size_t i = 0; i < fn.parameters.size(); ++i) allocate("%arg" + std::to_string(i));
+        for (const auto& block : fn.blocks) {
+            if (!labels.insert(block->name).second) throw std::runtime_error("duplicate block: " + block->name);
+            for (const auto& ins : block->instructions) {
+                if (!ins.result.empty()) {
+                    allocate(ins.result);
+                    if (ins.opcode == "alloca i32") addresses.insert(ins.result);
+                }
+            }
+        }
+        std::map<std::string, std::set<std::string>> cfg_predecessors;
+        for (const auto& block : fn.blocks) {
+            if (block->instructions.empty()) continue;
+            const auto terminator = words(block->instructions.back().opcode);
+            if (terminator.size() == 3 && terminator[0] == "br" && terminator[1] == "label") {
+                if (terminator[2].empty() || terminator[2][0] != '%')
+                    throw std::runtime_error("invalid branch target");
+                cfg_predecessors[terminator[2].substr(1)].insert(block->name);
+            } else if (terminator.size() == 7 && terminator[0] == "br" &&
+                       terminator[1] == "i1") {
+                for (const auto index : {4, 6}) {
+                    if (terminator[index].empty() || terminator[index][0] != '%')
+                        throw std::runtime_error("invalid branch target");
+                    cfg_predecessors[terminator[index].substr(1)].insert(block->name);
+                }
+            }
+        }
+        // Build edge-specific parallel copies. Each source gets a staging slot,
+        // so cycles such as a <- b, b <- a do not overwrite a live source.
+        const std::regex phi_pattern(R"(^phi\s+i32\s+(.+)$)");
+        const std::regex incoming_pattern(R"(\[\s*([^,\s]+)\s*,\s*(%[^\]\s]+)\s*\])");
+        for (const auto& block : fn.blocks) {
+            bool past_phi = false;
+            for (const auto& ins : block->instructions) {
+                if (ins.opcode.compare(0, 4, "phi ") != 0) {
+                    past_phi = true;
+                    continue;
+                }
+                if (past_phi || ins.result.empty())
+                    throw std::runtime_error("phi must appear at block entry with a result");
+                std::smatch match;
+                if (!std::regex_match(ins.opcode, match, phi_pattern))
+                    throw std::runtime_error("unsupported phi: " + ins.opcode);
+                const std::string incoming = match[1].str();
+                std::sregex_iterator it(incoming.begin(), incoming.end(), incoming_pattern), end;
+                size_t previous = 0;
+                bool first = true;
+                std::set<std::string> predecessors;
+                for (; it != end; ++it) {
+                    const auto& item = *it;
+                    std::string separator = incoming.substr(previous, item.position() - previous);
+                    separator.erase(std::remove_if(separator.begin(), separator.end(),
+                        [](unsigned char c) { return std::isspace(c); }), separator.end());
+                    if ((first && !separator.empty()) || (!first && separator != ","))
+                        throw std::runtime_error("invalid phi incoming list: " + ins.opcode);
+                    first = false;
+                    previous = item.position() + item.length();
+                    const std::string pred = item[2].str().substr(1);
+                    if (!labels.count(pred) || !predecessors.insert(pred).second)
+                        throw std::runtime_error("invalid phi predecessor: " + pred);
+                    const auto key = std::make_pair(pred, block->name);
+                    auto edge = phi_edges.find(key);
+                    if (edge == phi_edges.end()) {
+                        const std::string edge_label = ".Lphi." + fn.name + "." +
+                                                       std::to_string(phi_edges.size());
+                        edge = phi_edges.emplace(key, Edge{pred, block->name, edge_label, {}}).first;
+                    }
+                    edge->second.copies.push_back({item[1].str(), ins.result, next_slot});
+                    next_slot += 8;
+                }
+                if (first || incoming.find_first_not_of(" \t\r\n", previous) != std::string::npos)
+                    throw std::runtime_error("invalid phi incoming list: " + ins.opcode);
+                if (predecessors != cfg_predecessors[block->name])
+                    throw std::runtime_error("phi predecessors do not match control flow");
+            }
+        }
+        frame_size = align16(next_slot + 16);
+        output << ".text\n.globl " << fn.name << "\n" << fn.name << ":\n";
+        adjustSp(-frame_size);
+        memory("sd", "ra", frame_size - 8, "sp");
+        memory("sd", "s0", frame_size - 16, "sp");
+        line("mv s0, sp");
+        for (size_t i = 0; i < fn.parameters.size(); ++i) {
+            if (i < 8) saveValue("%arg" + std::to_string(i), "a" + std::to_string(i));
+            else {
+                memory("lw", "t0", frame_size + static_cast<int>((i - 8) * 8), "s0");
+                saveValue("%arg" + std::to_string(i), "t0");
+            }
+        }
+        for (const auto& block : fn.blocks) {
+            current_block = block->name;
+            output << ".L" << fn.name << "_" << block->name << ":\n";
+            for (const auto& ins : block->instructions) instruction(ins);
+        }
+        for (const auto& entry : phi_edges) {
+            const auto& edge = entry.second;
+            output << edge.label << ":\n";
+            for (const auto& copy : edge.copies) {
+                loadValue(copy.source, "t0");
+                memory("sw", "t0", copy.temporary, "s0");
+            }
+            for (const auto& copy : edge.copies) {
+                memory("lw", "t0", copy.temporary, "s0");
+                saveValue(copy.destination, "t0");
+            }
+            line("j .L" + fn.name + "_" + edge.destination);
+        }
+        output << epilogue << ":\n";
+        memory("ld", "ra", frame_size - 8, "s0");
+        memory("ld", "t0", frame_size - 16, "s0");
+        line("mv sp, s0");
+        adjustSp(frame_size);
+        line("mv s0, t0");
+        line("ret");
+    }
+public:
+    std::string run(const ModuleIR& module) {
+        for (const auto& fn : module.functions) function(fn);
+        return output.str();
+    }
+};
+}
+std::string generateAssembly(const ModuleIR& module) { return Backend().run(module); }
+bool writeAssembly(const ModuleIR& module, const std::string& path) {
+    const std::string assembly = generateAssembly(module);
+    std::ofstream out(path);
+    if (!out) return false;
+    out << assembly;
+    return static_cast<bool>(out);
+}
+}
