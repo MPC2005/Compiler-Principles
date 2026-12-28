@@ -1,0 +1,230 @@
+﻿import os
+import subprocess
+import random
+import tempfile
+import unittest
+from test_codegen import execute
+
+COMPILER = os.environ['TOYC_COMPILER']
+
+def compile_program(source, *options):
+    with tempfile.TemporaryDirectory() as directory:
+        return subprocess.run([COMPILER, *options], input=source, text=True,
+                              capture_output=True, cwd=directory, check=True).stdout
+
+class OptimizationTest(unittest.TestCase):
+    def test_constants_and_local_promotion(self):
+        source = 'int main() { int x = 2 + 3; int y = x * 4; return y; }'
+        original = compile_program(source, '-ir')
+        optimized = compile_program(source, '-ir', '-opt')
+        self.assertIn('alloca i32', original)
+        self.assertNotIn('alloca i32', optimized)
+        self.assertIn('ret i32 20', optimized)
+        self.assertEqual(execute(compile_program(source, '-asm', '-opt'))[0], 20)
+
+    def test_control_flow_and_side_effects(self):
+        programs = [
+            'int main() { int x = getint(); if (x) x = x + 2; else x = x - 2; putint(x); return x; }',
+            'int main() { int x = 0; while (x < 5) x = x + 1; return x; }',
+            'int main() { if (0) putint(42); else putint(7); return 3; }',
+            'int main() { int x = getint(); return (x + 1) * (x + 1); }',
+            'int main() { int x = 2147483647; return x + 1; }',
+        ]
+        for source in programs:
+            for inputs in [(0,), (3,)]:
+                with self.subTest(source=source, inputs=inputs):
+                    old = execute(compile_program(source, '-asm'), inputs)
+                    new = execute(compile_program(source, '-asm', '-opt'), inputs)
+                    self.assertEqual(old, new)
+
+    def test_never_fold_division_by_zero_or_overflow(self):
+        for expression in ['1 / 0', '(-2147483647 - 1) / -1']:
+            source = 'int main() { return ' + expression + '; }'
+            self.assertIn('sdiv', compile_program(source, '-ir', '-opt'))
+
+    def test_mem2reg_branch_and_loop_phi(self):
+        programs = [
+            ('int main() { int x = 0; if (getint()) x = 7; else x = 9; return x; }', [(0,), (1,)]),
+            ('int main() { int n = getint(); int x = 1; int i = 1; while (i <= n) { x = x * i; i = i + 1; } return x; }', [(0,), (1,), (5,)]),
+            ('int main() { int x = 1; int y = 2; int i = 0; while (i < 3) { int t = x; x = y; y = t; i = i + 1; } return x * 10 + y; }', [()]),
+            ('int f(int a) { if (a) a = a + 1; else a = a - 1; return a; } int main() { return f(getint()); }', [(0,), (10,)]),
+        ]
+        for source, inputs_list in programs:
+            optimized = compile_program(source, '-ir', '-opt')
+            self.assertIn('phi i32', optimized)
+            self.assertNotIn('alloca i32', optimized)
+            for inputs in inputs_list:
+                with self.subTest(source=source, inputs=inputs):
+                    self.assertEqual(execute(compile_program(source, '-asm'), inputs),
+                                     execute(compile_program(source, '-asm', '-opt'), inputs))
+
+    def test_uninitialized_path_is_not_replaced_with_zero(self):
+        source = 'int main() { int x; if (getint()) x = 4; return x; }'
+        optimized = compile_program(source, '-ir', '-opt')
+        self.assertIn('alloca i32', optimized)
+        self.assertIn('load i32', optimized)
+
+    def test_constant_division_and_remainder(self):
+        rng = random.Random(2718)
+        values = [-2147483648, -2147483647, -123456789, -17, -1, 0, 1, 17, 123456789, 2147483647]
+        values += [rng.randint(-2147483648, 2147483647) for _ in range(100)]
+        for divisor in (2, 3, 7, 8, 10, 31, 127, 65537, 2147483647, -2, -3, -7, -2147483648):
+            for op in ('/', '%'):
+                literal = '(-2147483647 - 1)' if divisor == -2147483648 else str(divisor)
+                source = 'int main() { int x = getint(); return x ' + op + ' ' + literal + '; }'
+                ir = compile_program(source, '-ir', '-opt')
+                self.assertNotIn('sdiv i32', ir)
+                self.assertNotIn('srem i32', ir)
+                base = compile_program(source, '-asm')
+                optimized = compile_program(source, '-asm', '-opt')
+                for x in values:
+                    with self.subTest(divisor=divisor, op=op, x=x):
+                        self.assertEqual(execute(base, (x,)), execute(optimized, (x,)))
+
+    def test_inlining_preserves_side_effect_order(self):
+        source = 'int f(int x) { putint(x); return x+1; } int main() { int y=f(getint()); putint(y); return y; }'
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertNotIn('call i32 @f', ir)
+        for x in (-7, 0, 8):
+            self.assertEqual(execute(compile_program(source, '-asm'), (x,)),
+                             execute(compile_program(source, '-asm', '-opt'), (x,)))
+
+    def test_inline_branches_and_loop_phi_edges(self):
+        source = '''int choose(int x) { if (x < 0) return 0-x; else return x+1; }
+int main() { int n=getint(); int i=0; int s=0;
+while(i<4) { if (i<n) s=s+choose(i-n); else s=s+choose(i); i=i+1; } return s; }'''
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertNotIn('call i32 @choose', ir)
+        base = compile_program(source, '-asm')
+        optimized = compile_program(source, '-asm', '-opt')
+        for value in (-3, 0, 1, 3, 8):
+            self.assertEqual(execute(base, (value,)), execute(optimized, (value,)))
+
+    def test_recursive_function_is_not_inlined(self):
+        source = 'int f(int x){if(x<2)return 1; else return x*f(x-1);} int main(){return f(5);}'
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertIn('call i32 @f', ir)
+        self.assertEqual(execute(compile_program(source, '-asm', '-opt'))[0], 120)
+
+    def test_nested_inlining_and_swapped_arguments(self):
+        source = 'int f(int a,int b){return a*10+b;} int g(int a,int b){return f(b,a);} int main(){return g(1,2);}'
+        self.assertEqual(execute(compile_program(source, '-asm', '-opt'))[0], 21)
+
+    def test_cse_only_reuses_dominating_expression(self):
+        source = '''int main(){int x=getint(); int a=x+7; int y=0;
+if(x) y=(x+7)*2; else y=(x+7)*3; return a+y;}'''
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertEqual(ir.count('add i32 %t1, 7'), 1)
+        for value in (-1, 0, 4):
+            self.assertEqual(execute(compile_program(source, '-asm'), (value,)),
+                             execute(compile_program(source, '-asm', '-opt'), (value,)))
+
+    def test_commuted_expression_and_left_constant_multiplication(self):
+        source = "int main(){int x=getint(); int y=getint(); return (x+y)+(y+x)+8*x;}"
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertEqual(ir.count('add i32 %t1, %t3') + ir.count('add i32 %t3, %t1'), 1)
+        self.assertIn('shl i32 %t1, 3', ir)
+        base = compile_program(source, '-asm')
+        optimized = compile_program(source, '-asm', '-opt')
+        for values in [(-7, 4), (0, 0), (2147483647, 1)]:
+            self.assertEqual(execute(base, values), execute(optimized, values))
+
+    def test_commuted_cse_across_dominated_branch(self):
+        source = "int main(){int x=getint(); int y=getint(); int a=x+y; if(x) return a+(y+x); return a+(x-y)+(y-x);}"
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertEqual(ir.count('add i32 %t1, %t3') + ir.count('add i32 %t3, %t1'), 1)
+        base = compile_program(source, '-asm')
+        optimized = compile_program(source, '-asm', '-opt')
+        for values in [(0, 9), (-3, 4), (8, -12)]:
+            self.assertEqual(execute(base, values), execute(optimized, values))
+
+    def test_algebraic_identities_preserve_effects(self):
+        source = "int main(){int x=getint(); putint(x-x); return (x==x)+(x!=x);}"
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertIn('call void @putint(i32 0)', ir)
+        self.assertIn('ret i32 1', ir)
+        for x in (-2147483648, 0, 2147483647):
+            self.assertEqual(execute(compile_program(source, '-asm'), (x,)),
+                             execute(compile_program(source, '-asm', '-opt'), (x,)))
+
+    def test_block_merge_and_successor_phi(self):
+        source = "int main(){int x=getint(); if(x){if(1) x=x+1; else x=x+9;} else x=x-1; return x;}"
+        optimized = compile_program(source, '-ir', '-opt')
+        self.assertNotIn('if.else3:', optimized)
+        for x in (-3, 0, 2):
+            self.assertEqual(execute(compile_program(source, '-asm'), (x,)),
+                             execute(compile_program(source, '-asm', '-opt'), (x,)))
+        straight = compile_program('int main(){int x=getint(); if(1) x=x+1; else x=x+9; return x;}', '-ir', '-opt')
+        self.assertNotIn('br label', straight)
+
+    def test_multiply_by_signed_high_bit(self):
+        source = "int main(){int x=getint(); return x*(-2147483647-1);}"
+        optimized = compile_program(source, '-ir', '-opt')
+        self.assertIn('shl i32', optimized)
+        base = compile_program(source, '-asm')
+        asm = compile_program(source, '-asm', '-opt')
+        for x in (-2147483648, -1, 0, 1, 2, 2147483647):
+            self.assertEqual(execute(base, (x,)), execute(asm, (x,)))
+
+    def test_jump_bypass_and_bitwise_identities_on_ir(self):
+        ir = subprocess.run([os.environ['TOYC_OPTIMIZER_FIXTURE']], text=True,
+                            capture_output=True, check=True).stdout
+        self.assertNotIn('mid:', ir)
+        self.assertIn('call void @putint(i32 0)', ir)
+        self.assertIn('ret i32 -1', ir)
+        self.assertNotIn('xor i32', ir)
+        self.assertNotIn('and i32', ir)
+        self.assertNotIn('or i32', ir)
+
+    def test_strength_reduction_for_three_and_seven(self):
+        for expression in ('x*3', '3*x', 'x*7', '7*x'):
+            source = 'int main(){int x=getint(); return ' + expression + ';}'
+            ir = compile_program(source, '-ir', '-opt')
+            self.assertIn('shl i32', ir)
+            self.assertNotIn('mul i32', ir)
+            baseline = compile_program(source, '-asm')
+            optimized = compile_program(source, '-asm', '-opt')
+            for value in (-2147483648, -17, -1, 0, 1, 17, 2147483647):
+                self.assertEqual(execute(baseline, (value,)), execute(optimized, (value,)))
+
+    def test_strength_reduction_short_addition_chains(self):
+        for factor in (5, 9, 10, 15):
+            source = f'int main(){{int x=getint(); return x*{factor};}}'
+            ir = compile_program(source, '-ir', '-opt')
+            self.assertNotIn('mul i32', ir)
+            baseline = compile_program(source, '-asm')
+            optimized = compile_program(source, '-asm', '-opt')
+            for value in (-2147483648, -12345, -1, 0, 1, 12345, 2147483647):
+                self.assertEqual(execute(baseline, (value,)), execute(optimized, (value,)))
+
+    def test_single_incoming_phi_merge_updates_successor_edge(self):
+        ir = subprocess.run([os.environ['TOYC_OPTIMIZER_FIXTURE'], 'phi'], text=True,
+                            capture_output=True, check=True).stdout
+        self.assertNotIn('single:', ir)
+        self.assertNotIn('%single ]', ir)
+        self.assertIn('phi i32', ir)
+        self.assertIn('%left ]', ir)
+        self.assertIn('%right ]', ir)
+
+    def test_loop_invariant_and_phi_simplification(self):
+        source = 'int main(){int n=getint(); int i=0; int sum=0; while(i<3){sum=sum+(n+2); i=i+1;} return sum;}'
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertLess(ir.index('add i32 %t1, 2'), ir.index('while.cond'))
+        branch = 'int main(){int x=getint(); if(1) x=x+1; else x=x+9; return x;}'
+        result = compile_program(branch, '-ir', '-opt')
+        self.assertNotIn('if.else', result)
+        self.assertNotIn('phi i32', result)
+
+    def test_weighted_layout_preserves_loop_edges(self):
+        source = 'int main(){int n=getint();int i=0;while(i<n){i=i+1;}return i;}'
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertLess(ir.index('entry:'), ir.index('while.body1:'))
+        self.assertLess(ir.index('while.body1:'), ir.index('while.cond0:'))
+        self.assertIn('br label %while.cond0', ir)
+        base = compile_program(source, '-asm')
+        optimized = compile_program(source, '-asm', '-opt')
+        for value in (-1, 0, 1, 5):
+            self.assertEqual(execute(base, (value,)), execute(optimized, (value,)))
+
+if __name__ == '__main__':
+    unittest.main()
