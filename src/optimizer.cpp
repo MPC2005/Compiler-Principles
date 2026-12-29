@@ -320,6 +320,56 @@ bool dce(FunctionIR& fn) {
     }
     return changed;
 }
+
+// Remove natural loops whose body has no observable operation and whose
+// values do not escape the loop.  DCE intentionally keeps branch terminators,
+// so a loop made only of induction/control values would otherwise execute at
+// run time forever (the p01 benchmark contains an 8-iteration dead loop).
+bool removeDeadLoops(FunctionIR& fn) {
+    if (fn.blocks.size() < 2) return false;
+    detail::Graph graph(fn);
+    const auto loops = detail::naturalLoops(graph);
+    const std::regex label(R"(label %([A-Za-z0-9_.$]+))");
+    for (const auto& entry : loops) {
+        const int head = entry.first;
+        const detail::Set& members = entry.second;
+        detail::Set outsidePred;
+        for (int p : graph.pred[head]) if (!members.count(p)) outsidePred.insert(p);
+        if (outsidePred.empty()) continue;
+        detail::Set exits;
+        bool observable = false;
+        std::set<std::string> defs;
+        for (int b : members) {
+            for (const auto& ins : fn.blocks[b]->instructions) {
+                if (!ins.result.empty()) defs.insert(ins.result);
+                if (!ins.result.empty() && !removable(ins)) observable = true;
+                if (ins.result.empty() && b != head && ins.opcode.compare(0, 3, "br ") != 0) observable = true;
+            }
+            for (int s : graph.succ[b]) if (!members.count(s)) exits.insert(s);
+        }
+        if (observable || exits.size() != 1) continue;
+        const int exit = *exits.begin();
+        bool escapes = false;
+        for (size_t i = 0; i < fn.blocks.size() && !escapes; ++i) if (!members.count(static_cast<int>(i)))
+            for (const auto& ins : fn.blocks[i]->instructions)
+                for (auto it = std::sregex_iterator(ins.opcode.begin(), ins.opcode.end(), valuePattern); it != std::sregex_iterator(); ++it)
+                    if (defs.count(it->str())) { escapes = true; break; }
+        if (escapes) continue;
+        for (int p : outsidePred) {
+            auto& term = fn.blocks[p]->instructions.back().opcode;
+            std::string from = "label %" + fn.blocks[head]->name;
+            std::string to = "label %" + fn.blocks[exit]->name;
+            size_t pos = 0;
+            while ((pos = term.find(from, pos)) != std::string::npos) { term.replace(pos, from.size(), to); pos += to.size(); }
+        }
+        fn.blocks.erase(std::remove_if(fn.blocks.begin(), fn.blocks.end(), [&](const std::shared_ptr<BasicBlock>& b) {
+            int i = 0; while (i < static_cast<int>(fn.blocks.size()) && fn.blocks[i].get() != b.get()) ++i;
+            return members.count(i) != 0;
+        }), fn.blocks.end());
+        return true;
+    }
+    return false;
+}
 }
 void optimizeModule(ModuleIR& module) {
     for (auto& fn : module.functions) {
@@ -335,6 +385,7 @@ void optimizeModule(ModuleIR& module) {
             changed = bypassJump(fn) || changed;
             changed = mergeBlocks(fn) || changed;
             changed = optimizeAdvanced(fn) || changed; changed = dce(fn) || changed;
+            changed = removeDeadLoops(fn) || changed;
             if (!changed) break;
         }
     }
@@ -345,6 +396,7 @@ void optimizeModule(ModuleIR& module) {
             changed = bypassJump(fn) || changed;
             changed = mergeBlocks(fn) || changed;
             changed = optimizeAdvanced(fn) || changed; changed = dce(fn) || changed;
+            changed = removeDeadLoops(fn) || changed;
             if (!changed) break;
         }
         layoutBlocks(fn);
