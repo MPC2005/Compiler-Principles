@@ -39,9 +39,15 @@ def execute(assembly, inputs=()):
         get = lambda r: 0 if r == 'zero' else registers.get(r, 0)
         def put(reg, value):
             if reg != 'zero': registers[reg] = signed(value)
+        immediate = {'slliw':'sllw','sraiw':'sraw','srliw':'srlw','slli':'sll',
+                     'srli':'srl','srai':'sra','andi':'and','ori':'or'}
+        if op in immediate:
+            put('imm', int(args[2]))
+            args[2] = 'imm'
+            op = immediate[op]
         if op == 'li': put(args[0], int(args[1]))
         elif op == 'mv': put(args[0], get(args[1]))
-        elif op in ('add', 'addi', 'addiw', 'addw', 'sub', 'subw', 'mul', 'mulw', 'divw', 'remw', 'xor', 'xori', 'slt', 'and', 'sllw', 'sraw', 'sll', 'srl', 'sra'):
+        elif op in ('add', 'addi', 'addiw', 'addw', 'sub', 'subw', 'mul', 'mulw', 'divw', 'remw', 'xor', 'xori', 'slt', 'and', 'sllw', 'sraw', 'srlw', 'or', 'sll', 'srl', 'sra'):
             a = get(args[1])
             b = int(args[2]) if op in ('addi', 'addiw', 'xori') else get(args[2])
             if op in ('add', 'addi', 'addiw', 'addw'): value = a + b
@@ -52,6 +58,8 @@ def execute(assembly, inputs=()):
                 quotient = abs(a) // abs(b) * (-1 if (a < 0) != (b < 0) else 1)
                 value = quotient if op == 'divw' else a - quotient * b
             elif op in ('xor', 'xori'): value = a ^ b
+            elif op == 'or': value = a | b
+            elif op == 'srlw': value = (a & 0xffffffff) >> (b & 31)
             elif op == 'and': value = a & b
             elif op == 'sllw': value = signed(a, 32) << (b & 31)
             elif op == 'sraw': value = signed(a, 32) >> (b & 31)
@@ -68,6 +76,10 @@ def execute(assembly, inputs=()):
             if op in ('sw', 'sd'): memory[address] = get(args[0])
             else: put(args[0], signed(memory.get(address, 0), 32 if op == 'lw' else 64))
         elif op == 'j': pc = labels[args[0]]
+        elif op in ('beq','bne','blt','bge'):
+            a, b = get(args[0]), get(args[1])
+            if {'beq':a==b, 'bne':a!=b, 'blt':a<b, 'bge':a>=b}[op]:
+                pc = labels[args[2]]
         elif op == 'bnez':
             if get(args[0]) != 0: pc = labels[args[1]]
         elif op == 'call':
@@ -150,6 +162,26 @@ int main() { return ten(1,2,3,4,5,6,7,8,9,10); }''', 55)
         self.assertIn('ld s11,', asm)
         self.assertIn('sw ', asm)
         self.assertEqual(execute(asm, range(20)), (190, [7]))
+
+    def test_tail_call_swaps_arguments(self):
+        source = """int f(int n,int a,int b){
+            if(n<=0)return a;
+            return f(n-1,b,a);
+        }
+        int main(){return f(getint(),7,19);}"""
+        asm = compile_source(source, '-opt')
+        self.assertEqual(asm.count('call f\n'), 1)
+        self.assertEqual(execute(asm, [20001]), (19, []))
+
+    def test_fused_branches(self):
+        for op in ['==','!=','<','>','<=','>=']:
+            source = ('int main(){int a=getint();int b=getint();'
+                      'if(a'+op+'b)return 17;else return 9;}')
+            base = compile_source(source)
+            opt = compile_source(source, '-opt')
+            self.assertRegex(opt, r'\b(beq|bne|blt|bge) ')
+            for pair in [(-1,2),(2,-1),(0,0),(-2147483648,2147483647)]:
+                self.assertEqual(execute(base, pair), execute(opt, pair))
 
     def test_register_arithmetic(self):
         asm = compile_source('int main(){int x=getint();return x+17;}', '-opt')

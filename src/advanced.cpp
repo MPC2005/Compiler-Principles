@@ -223,30 +223,23 @@ bool strength(FunctionIR& fn) {
                     }
                     changed = true;
                 } else if (d != 0 && d != 1 && d != -1 && d >= -2147483648LL && d <= 2147483647LL) {
-                    // floor(2^32 / |d|) gives an estimate at most one below
-                    // floor(|x| / |d|); correct it from the remainder.
+                    // 用略大于 1/|d| 的定点数做乘法。位数足够时，误差小于
+                    // 1/|d|，不会跨过下一个整数。负数向下取整后再加 1。
                     const long long magnitude = d < 0 ? -d : d;
-                    const unsigned long long reciprocal = 4294967296ULL / static_cast<unsigned long long>(magnitude);
+                    int k = 0;
+                    while ((1LL << k) < magnitude) ++k;
+                    const int shift = 31 + k;
+                    // 即使整除也加 1，让负整数商的修正规则一致。
+                    // |x|=2^31 且除数为 2 的幂时误差恰为 1/|d|，此时整除。
+                    const long long reciprocal = (1LL << shift) / magnitude + 1;
                     const std::string wide = fresh(names, counter), sign = fresh(names, counter);
-                    const std::string bits = fresh(names, counter), absolute = fresh(names, counter);
                     const std::string product = fresh(names, counter), estimate = fresh(names, counter);
-                    const std::string qtimes = fresh(names, counter), rem = fresh(names, counter);
-                    const std::string correction = fresh(names, counter), carry = fresh(names, counter);
-                    const std::string qabs = fresh(names, counter), signedbits = fresh(names, counter);
                     const std::string signedq = fresh(names, counter);
                     out.push_back({wide, "sext i32 " + x + " to i64"});
+                    out.push_back({product, "mul i64 " + wide + ", " + std::to_string(reciprocal)});
+                    out.push_back({estimate, "ashr i64 " + product + ", " + std::to_string(shift)});
                     out.push_back({sign, "ashr i64 " + wide + ", 63"});
-                    out.push_back({bits, "xor i64 " + wide + ", " + sign});
-                    out.push_back({absolute, "sub i64 " + bits + ", " + sign});
-                    out.push_back({product, "mul i64 " + absolute + ", " + std::to_string(reciprocal)});
-                    out.push_back({estimate, "lshr i64 " + product + ", 32"});
-                    out.push_back({qtimes, "mul i64 " + estimate + ", " + std::to_string(magnitude)});
-                    out.push_back({rem, "sub i64 " + absolute + ", " + qtimes});
-                    out.push_back({correction, "icmp sge i64 " + rem + ", " + std::to_string(magnitude)});
-                    out.push_back({carry, "zext i1 " + correction + " to i64"});
-                    out.push_back({qabs, "add i64 " + estimate + ", " + carry});
-                    out.push_back({signedbits, "xor i64 " + qabs + ", " + sign});
-                    out.push_back({signedq, "sub i64 " + signedbits + ", " + sign});
+                    out.push_back({signedq, "sub i64 " + estimate + ", " + sign});
                     std::string finalq = signedq;
                     if (d < 0) {
                         finalq = fresh(names, counter);
@@ -293,7 +286,7 @@ bool inlineFunctions(ModuleIR& module) {
     };
     bool changed = false;
     for (auto& fn : module.functions) {
-        int counter = 0, budget = 100;
+        int counter = 0, budget = 240;
         auto names = allNames(fn);
         // Restart after each insertion: block vectors and call-site iterators change.
         bool inserted = true;
@@ -317,7 +310,7 @@ bool inlineFunctions(ModuleIR& module) {
                             if ((match[1] == "i32" && ins.opcode.compare(0, 8, "ret i32 ") != 0) || (match[1] == "void" && ins.opcode != "ret void")) legal = false;
                         }
                     }
-                    if (!legal || !returns || count > 35 || static_cast<int>(count) > budget || ii + 1 >= original->instructions.size()) continue;
+                    if (!legal || !returns || count > 72 || static_cast<int>(count) > budget || ii + 1 >= original->instructions.size()) continue;
                     Map rename;
                     for (size_t j = 0; j < args.size(); ++j) rename["%arg" + std::to_string(j)] = args[j];
                     for (const auto& cb : callee.blocks) rename["%" + cb->name] = fresh(names, counter);

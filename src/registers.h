@@ -21,6 +21,7 @@ class RegisterAllocator {
     std::map<std::string, Block> blocks;
     std::map<std::string, Interval> ranges;
     std::set<int> calls;
+    std::map<std::string, Values> partners;
     int position = 0;
 
     void touch(const std::string& name, int point) {
@@ -37,7 +38,8 @@ public:
         Block& block = blocks[label];
         // 块入口早于第一条指令。若第一条就是 call，入口活跃值也可能跨调用。
         if (!block.first) block.first = ++position;
-        ++position;
+        // 先读操作数，再写结果。最后一次读取后允许结果复用源寄存器。
+        position += 2;
         block.last = position;
         if (tokens.at(0) == "call") calls.insert(position);
         // phi 的输入在前驱块末尾读取，所有输出在块入口同时定义。
@@ -47,7 +49,7 @@ public:
                 const auto& value = tokens[i];
                 if (value[0] != '%' || tokens[i-1] == "label") continue;
                 if (!block.def.count(value)) block.use.insert(value);
-                touch(value, position);
+                touch(value, position - 1);
             }
         }
         if (!result.empty()) {
@@ -56,7 +58,10 @@ public:
         }
     }
 
-    void phiInput(const std::string& pred, const std::string& value) {
+    void phiInput(const std::string& pred, const std::string& value, const std::string& dest) {
+        // Phi 两端若没有同时活跃，尽量分到同一寄存器。
+        partners[value].insert(dest);
+        partners[dest].insert(value);
         if (value[0] == '%') blocks.at(pred).liveOut.insert(value);
     }
 
@@ -103,12 +108,17 @@ public:
             auto call = calls.upper_bound(value.first);
             bool crossesCall = call != calls.end() && *call < value.last;
             std::string chosen;
+            std::string freeReg;
             int latest = value.last;
             for (const auto& reg : pool) {
                 if (crossesCall && reg[0] == 't') continue;
                 if (!busy.count(reg) || busy.at(reg).last < value.first) {
-                    chosen = reg;
-                    break;
+                    if (freeReg.empty()) freeReg = reg;
+                    if (busy.count(reg) && partners[value.name].count(busy.at(reg).name)) {
+                        freeReg = reg;
+                        break;
+                    }
+                    continue;
                 }
                 // 全满时，把结束最晚的值放到栈上。此时还没有输出汇编。
                 if (busy.at(reg).last > latest) {
@@ -116,6 +126,7 @@ public:
                     chosen = reg;
                 }
             }
+            if (!freeReg.empty()) chosen = freeReg;
             if (chosen.empty()) continue;
             if (busy.count(chosen) && busy.at(chosen).last >= value.first)
                 assigned.erase(busy.at(chosen).name);

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <regex>
@@ -52,6 +53,8 @@ std::string peephole(const std::string& assembly) {
 
 class Backend {
     bool optimize;
+    std::map<std::string, int> uses;
+    std::string restart;
     std::map<std::string, std::string> regs;
     std::map<std::string, int> saved;
     std::ostringstream output;
@@ -147,7 +150,7 @@ class Backend {
         if (edge != phi_edges.end()) return edge->second.label;
         return ".L" + function_name + "_" + value.substr(1);
     }
-    void call(const Instruction& ins, const std::vector<std::string>& v) {
+    void call(const Instruction& ins, const std::vector<std::string>& v, bool tail = false) {
         if (v.size() < 3 || (v[1] != "i32" && v[1] != "void") ||
             v[2].empty() || v[2][0] != '@' || (v.size() - 3) % 2 != 0)
             throw std::runtime_error("invalid call: " + ins.opcode);
@@ -167,6 +170,11 @@ class Backend {
         for (size_t i = 0; i < args.size() && i < 8; ++i) {
             loadValue(args[i], "a" + std::to_string(i));
         }
+        // 尾递归的实参已全部放入 a0~a7，跳回参数接收处，复用栈帧。
+        if (tail) {
+            line("j " + restart);
+            return;
+        }
         line("call " + v[2].substr(1));
         adjustSp(stack_bytes);
         if (!ins.result.empty()) saveValue(ins.result, "a0");
@@ -182,10 +190,27 @@ class Backend {
                   const std::string& op, bool wide) {
         std::string left = operand(v[2], "t0", wide);
         std::string dest = regs.count(ins.result) ? regs.at(ins.result) : "t2";
-        // 小常量直接编码到指令里，省去一次 li。
-        if (optimize && op == "addw" && v[3][0] != '%' &&
-            std::stoll(v[3]) >= -2048 && std::stoll(v[3]) <= 2047) {
-            line("addiw " + dest + ", " + left + ", " + v[3]);
+        std::string immediate;
+        long long n = 0;
+        if (optimize && v[3][0] != '%') {
+            n = std::stoll(v[3]);
+            if (op == "subw" && n >= -2047 && n <= 2048) {
+                immediate = "addiw";
+                n = -n;
+            } else if (n >= -2048 && n <= 2047) {
+                if (op == "addw") immediate = "addiw";
+                if (op == "add") immediate = "addi";
+                if (op == "and" || op == "or" || op == "xor") immediate = op + "i";
+            }
+            if (n >= 0 && n < (wide ? 64 : 32)) {
+                if (op == "sllw") immediate = "slliw";
+                if (op == "sraw") immediate = "sraiw";
+                if (op == "srlw") immediate = "srliw";
+                if (op == "sll" || op == "sra" || op == "srl") immediate = op + "i";
+            }
+        }
+        if (!immediate.empty()) {
+            line(immediate + " " + dest + ", " + left + ", " + std::to_string(n));
         } else {
             std::string right = operand(v[3], "t1", wide);
             line(op + " " + dest + ", " + left + ", " + right);
@@ -240,9 +265,12 @@ class Backend {
         if ((op == "sext" || op == "trunc") && v.size() == 5 && v[3] == "to" &&
             ((op == "sext" && v[1] == "i32" && v[4] == "i64") ||
              (op == "trunc" && v[1] == "i64" && v[4] == "i32"))) {
-            loadValue(v[2], "t0", op == "trunc");
-            if (op == "trunc") line("addiw t0, t0, 0");
-            saveValue(ins.result, "t0");
+            std::string src = operand(v[2], "t0", op == "trunc");
+            if (op == "trunc") {
+                std::string dest = regs.count(ins.result) ? regs.at(ins.result) : "t0";
+                line("addiw " + dest + ", " + src + ", 0");
+                saveValue(ins.result, dest);
+            } else saveValue(ins.result, src);
             return;
         }
         if (op == "icmp" && v.size() == 5 && (v[2] == "i32" || v[2] == "i64")) {
@@ -291,6 +319,90 @@ class Backend {
             written.insert(regs.count(copy.destination) ? regs.at(copy.destination) : copy.destination);
         }
         return false;
+    }
+
+    void emitCopies(const Edge& edge) {
+        if (optimize && !needsStaging(edge)) {
+            for (const auto& copy : edge.copies)
+                saveValue(copy.destination, operand(copy.source, "t0", false));
+            return;
+        }
+        // 交换等情况先读完再写。参数寄存器不参与分配，在边上可作临时寄存器。
+        bool useArgs = optimize && edge.copies.size() <= 8;
+        for (size_t i = 0; i < edge.copies.size(); ++i) {
+            const auto& copy = edge.copies[i];
+            if (useArgs) loadValue(copy.source, "a" + std::to_string(i));
+            else {
+                loadValue(copy.source, "t0");
+                memory("sw", "t0", copy.temporary, "s0");
+            }
+        }
+        for (size_t i = 0; i < edge.copies.size(); ++i) {
+            const auto& copy = edge.copies[i];
+            if (useArgs) saveValue(copy.destination, "a" + std::to_string(i));
+            else {
+                memory("lw", "t0", copy.temporary, "s0");
+                saveValue(copy.destination, "t0");
+            }
+        }
+    }
+
+    // 仅合并连续、结果只用一次的比较链，避免删掉其他地方需要的值。
+    bool fusedBranch(const std::vector<Instruction>& code, size_t i) {
+        if (code.size() - i != 4 && code.size() - i != 2) return false;
+        auto cmp = words(code[i].opcode);
+        auto br = words(code.back().opcode);
+        if (cmp.size() != 5 || cmp[0] != "icmp" || br.size() != 7 || br[0] != "br")
+            return false;
+        if (uses[code[i].result] != 1) return false;
+        if (code.size() - i == 4) {
+            const auto& ext = code[i+1];
+            const auto& test = code[i+2];
+            if (ext.opcode != "zext i1 " + code[i].result + " to i32" ||
+                test.opcode != "icmp ne i32 " + ext.result + ", 0" ||
+                uses[ext.result] != 1 || uses[test.result] != 1) return false;
+        }
+        if (br[2] != code[code.size()-2].result) return false;
+        std::string yes = target(br[4]), no = target(br[6]);
+        std::string left = operand(cmp[3], "t0", cmp[2] == "i64");
+        std::string right = operand(cmp[4], "t1", cmp[2] == "i64");
+        if (cmp[1] == "sgt" || cmp[1] == "sle") std::swap(left, right);
+        bool equal = cmp[1] == "eq" || cmp[1] == "ne";
+        bool invert = cmp[1] == "ne" || cmp[1] == "sge" || cmp[1] == "sle";
+        // 真分支紧跟当前块时，反转条件，让它自然顺序执行。
+        if (yes == next_block) {
+            std::swap(yes, no);
+            invert = !invert;
+        }
+        std::string op = equal ? (invert ? "bne" : "beq") : (invert ? "bge" : "blt");
+        line(op + " " + left + ", " + right + ", " + yes);
+        if (no != next_block) line("j " + no);
+        return true;
+    }
+
+    void emitBlock(const std::vector<Instruction>& code) {
+        for (size_t i = 0; i < code.size(); ++i) {
+            const auto& ins = code[i];
+            if (optimize && fusedBranch(code, i)) return;
+            if (!restart.empty() && i + 2 == code.size()) {
+                auto v = words(ins.opcode);
+                if (v.size() >= 3 && v[0] == "call" && v[2] == "@" + function_name &&
+                    (code.back().opcode == "ret i32 " + ins.result ||
+                     (v[1] == "void" && code.back().opcode == "ret void"))) {
+                    call(ins, v, true);
+                    return;
+                }
+            }
+            // 唯一出口的块可以在跳转前直接完成 Phi 复制。
+            if (optimize && ins.opcode.find("br label %") == 0) {
+                auto edge = phi_edges.find({current_block, ins.opcode.substr(10)});
+                if (edge != phi_edges.end()) {
+                    emitCopies(edge->second);
+                    phi_edges.erase(edge);
+                }
+            }
+            instruction(ins);
+        }
     }
 
     void function(const FunctionIR& fn) {
@@ -377,15 +489,41 @@ class Backend {
             }
         }
         if (optimize) {
+            uses.clear();
+            static const std::regex valuePattern(R"(%[A-Za-z0-9_.$]+)");
+            for (const auto& block : fn.blocks) {
+                for (const auto& ins : block->instructions) {
+                    const auto& text = ins.opcode;
+                    for (std::sregex_iterator it(text.begin(), text.end(), valuePattern), end; it != end; ++it)
+                        ++uses[it->str()];
+                }
+            }
             RegisterAllocator allocator;
             for (size_t i = 0; i < fn.parameters.size(); ++i)
                 allocator.argument("%arg" + std::to_string(i));
-            for (const auto& block : fn.blocks)
+            // 按控制流逆后序编号，让循环头先于循环体，缩短循环变量的区间。
+            // 汇编的输出顺序仍按原布局，便于相邻块直接顺序执行。
+            std::map<std::string, const BasicBlock*> byName;
+            for (const auto& block : fn.blocks) byName[block->name] = block.get();
+            std::vector<const BasicBlock*> order;
+            std::set<std::string> visited;
+            std::function<void(const BasicBlock*)> visit = [&](const BasicBlock* block) {
+                if (!visited.insert(block->name).second) return;
+                if (!block->instructions.empty()) {
+                    auto end = words(block->instructions.back().opcode);
+                    for (size_t i = 1; i < end.size(); ++i)
+                        if (end[i-1] == "label") visit(byName.at(end[i].substr(1)));
+                }
+                order.push_back(block);
+            };
+            for (const auto& block : fn.blocks) visit(block.get());
+            std::reverse(order.begin(), order.end());
+            for (const auto* block : order)
                 for (const auto& ins : block->instructions)
                     allocator.instruction(block->name, ins.result, words(ins.opcode));
             for (const auto& edge : phi_edges)
                 for (const auto& copy : edge.second.copies)
-                    allocator.phiInput(edge.second.predecessor, copy.source);
+                    allocator.phiInput(edge.second.predecessor, copy.source, copy.destination);
             regs = allocator.allocate(cfg_predecessors, addresses);
 
             // 重新紧凑排列栈帧，只给局部地址、溢出值和用过的 s 寄存器留空间。
@@ -402,7 +540,7 @@ class Backend {
             int base = next_slot;
             for (auto& item : phi_edges) {
                 auto& copies = item.second.copies;
-                if (!needsStaging(item.second)) continue;
+                if (copies.size() <= 8 || !needsStaging(item.second)) continue;
                 int offset = base;
                 for (auto& copy : copies) { copy.temporary = offset; offset += 8; }
                 next_slot = std::max(next_slot, offset);
@@ -415,6 +553,11 @@ class Backend {
         memory("sd", "s0", frame_size - 16, "sp");
         line("mv s0, sp");
         for (const auto& reg : saved) memory("sd", reg.first, reg.second, "s0");
+        restart.clear();
+        if (optimize && fn.parameters.size() <= 8 && addresses.empty()) {
+            restart = ".Lrestart." + fn.name;
+            output << restart << ":\n";
+        }
         for (size_t i = 0; i < fn.parameters.size(); ++i) {
             if (i < 8) saveValue("%arg" + std::to_string(i), "a" + std::to_string(i));
             else {
@@ -427,24 +570,12 @@ class Backend {
             current_block = block->name;
             next_block = blockIndex + 1 < fn.blocks.size() ? ".L" + fn.name + "_" + fn.blocks[blockIndex + 1]->name : "";
             output << ".L" << fn.name << "_" << block->name << ":\n";
-            for (const auto& ins : block->instructions) instruction(ins);
+            emitBlock(block->instructions);
         }
-        for (const auto& entry : phi_edges) {
-            const auto& edge = entry.second;
+        for (const auto& item : phi_edges) {
+            const auto& edge = item.second;
             output << edge.label << ":\n";
-            if (optimize && !needsStaging(edge)) {
-                for (const auto& copy : edge.copies)
-                    saveValue(copy.destination, operand(copy.source, "t0", false));
-            } else {
-                for (const auto& copy : edge.copies) {
-                    loadValue(copy.source, "t0");
-                    memory("sw", "t0", copy.temporary, "s0");
-                }
-                for (const auto& copy : edge.copies) {
-                    memory("lw", "t0", copy.temporary, "s0");
-                    saveValue(copy.destination, "t0");
-                }
-            }
+            emitCopies(edge);
             line("j .L" + fn.name + "_" + edge.destination);
         }
         output << epilogue << ":\n";
