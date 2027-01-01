@@ -393,6 +393,7 @@ void optimizeModule(ModuleIR& module) {
     }
     inlineFunctions(module);
     for (auto& fn : module.functions) {
+        turnTailCallsIntoLoop(fn);
         for (int round = 0; round < 100; ++round) {
             bool changed = simplify(fn); changed = prune(fn) || changed;
             changed = bypassJump(fn) || changed;
@@ -401,6 +402,9 @@ void optimizeModule(ModuleIR& module) {
             changed = removeDeadLoops(fn) || changed;
             if (!changed) break;
         }
+        optimizeCountedLoops(fn);
+        prune(fn);
+        dce(fn);
         layoutBlocks(fn);
     }
 }

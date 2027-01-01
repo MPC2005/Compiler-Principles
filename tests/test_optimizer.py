@@ -206,6 +206,93 @@ if(x) y=(x+7)*2; else y=(x+7)*3; return a+y;}'''
         self.assertIn('%left ]', ir)
         self.assertIn('%right ]', ir)
 
+    def test_unroll_boundaries_and_affine_index(self):
+        source = """int main() {
+            int n=getint(); int a=getint(); int b=getint();
+            int i=0; int sum=0;
+            while(i<n){sum=(sum+(i*a+b)%1024)%10007; i=i+1;}
+            putint(i); return sum;
+        }"""
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertIn(', -4', ir)
+        self.assertNotRegex(ir, r'mul i32 %m2r\.\d+, %t\d+')
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for n in (-2147483648, -3, 0, 1, 2, 3, 4, 5, 7, 8, 9, 31, 32, 33):
+            for step, bias in [(317, 37), (-19, -3), (2147483647, 2147483647)]:
+                inputs = (n, step, bias)
+                with self.subTest(inputs=inputs):
+                    self.assertEqual(execute(opt, inputs), execute(base, inputs))
+
+    def test_fixed_bound_with_and_without_remainder(self):
+        for bound in (16, 17, 18, 19, 64):
+            source = """int main(){int s=getint(); int i=0;
+                while(i<BOUND){s=(s+i*13+7)%10007; i=i+1;}
+                putint(i);return s;}""".replace('BOUND', str(bound))
+            base = compile_program(source, '-asm')
+            opt = compile_program(source, '-asm', '-opt')
+            self.assertEqual(execute(opt, (-317,)), execute(base, (-317,)))
+
+    def test_remainder_test_and_signed_result(self):
+        for action in ('return 7;', 'return r;'):
+            source = ('int main(){int x=getint();int r=x%8;'
+                      'if(r==0)return 1;' + action + '}')
+            base = compile_program(source, '-asm')
+            opt = compile_program(source, '-asm', '-opt')
+            for value in (-2147483648, -17, -16, -3, 0, 8, 9):
+                self.assertEqual(execute(opt, (value,)), execute(base, (value,)))
+
+    def test_unroll_parallel_updates(self):
+        source = """int main(){
+            int n=getint(); int x=1;int y=2;int i=0;
+            while(i<n){int tmp=x; x=y; y=tmp+i; i=i+1;}
+            return x*10+y;
+        }"""
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for n in range(20):
+            self.assertEqual(execute(opt, (n,)), execute(base, (n,)))
+
+    def test_loop_bound_that_changes_each_iteration(self):
+        source = """int main(){
+            int n=getint(); int i=0;int s=0;
+            while(i<n){s=s+i; n=n-1; i=i+1;}
+            return s;
+        }"""
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for n in range(18):
+            self.assertEqual(execute(opt, (n,)), execute(base, (n,)))
+
+    def test_tail_call_multiple_paths_and_unchanged_argument(self):
+        source = """int f(int n,int a,int b,int k) {
+            if(n<=0)return a;
+            if(n%2==0)return f(n-1,b,a+k,k);
+            return f(n-1,(a*3+b)%10007,b,k);
+        }
+        int main(){return f(getint(),703,19,5);}"""
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertEqual(ir.count('call i32 @f('), 1)
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for n in (-5,0,1,2,3,7,21,100):
+            self.assertEqual(execute(opt, (n,)), execute(base, (n,)))
+
+    def test_nested_counted_loop_restarts(self):
+        source = """int main(){
+            int n=getint(); int s=0; int i=0;
+            while(i<5){
+                int j=0;
+                while(j<n){s=(s+j*(i+2)+7)%10007; j=j+1;}
+                i=i+1;
+            }
+            return s;
+        }"""
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for n in (-3,0,2,4,7,16,21):
+            self.assertEqual(execute(opt, (n,)), execute(base, (n,)))
+
     def test_inline_chain_preserves_loop_counter(self):
         source = """int inc(int x) { return x + 1; }
         int main() {

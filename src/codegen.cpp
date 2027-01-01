@@ -1,5 +1,6 @@
 #include "codegen.h"
 #include "registers.h"
+#include "optimizer_util.h"
 
 #include <algorithm>
 #include <cctype>
@@ -54,7 +55,7 @@ std::string peephole(const std::string& assembly) {
 class Backend {
     bool optimize;
     std::map<std::string, int> uses;
-    std::string restart;
+    std::map<std::string, std::string> constants;
     std::map<std::string, std::string> regs;
     std::map<std::string, int> saved;
     std::ostringstream output;
@@ -150,7 +151,7 @@ class Backend {
         if (edge != phi_edges.end()) return edge->second.label;
         return ".L" + function_name + "_" + value.substr(1);
     }
-    void call(const Instruction& ins, const std::vector<std::string>& v, bool tail = false) {
+    void call(const Instruction& ins, const std::vector<std::string>& v) {
         if (v.size() < 3 || (v[1] != "i32" && v[1] != "void") ||
             v[2].empty() || v[2][0] != '@' || (v.size() - 3) % 2 != 0)
             throw std::runtime_error("invalid call: " + ins.opcode);
@@ -170,11 +171,6 @@ class Backend {
         for (size_t i = 0; i < args.size() && i < 8; ++i) {
             loadValue(args[i], "a" + std::to_string(i));
         }
-        // 尾递归的实参已全部放入 a0~a7，跳回参数接收处，复用栈帧。
-        if (tail) {
-            line("j " + restart);
-            return;
-        }
         line("call " + v[2].substr(1));
         adjustSp(stack_bytes);
         if (!ins.result.empty()) saveValue(ins.result, "a0");
@@ -182,6 +178,10 @@ class Backend {
     std::string operand(const std::string& value, const std::string& scratch, bool wide) {
         if (regs.count(value)) return regs.at(value);
         if (optimize && value == "0") return "zero";
+        if (constants.count(value)) {
+            long long n = std::stoll(value);
+            if (wide || (n >= -2147483648LL && n <= 2147483647LL)) return constants.at(value);
+        }
         loadValue(value, scratch, wide);
         return scratch;
     }
@@ -384,15 +384,6 @@ class Backend {
         for (size_t i = 0; i < code.size(); ++i) {
             const auto& ins = code[i];
             if (optimize && fusedBranch(code, i)) return;
-            if (!restart.empty() && i + 2 == code.size()) {
-                auto v = words(ins.opcode);
-                if (v.size() >= 3 && v[0] == "call" && v[2] == "@" + function_name &&
-                    (code.back().opcode == "ret i32 " + ins.result ||
-                     (v[1] == "void" && code.back().opcode == "ret void"))) {
-                    call(ins, v, true);
-                    return;
-                }
-            }
             // 唯一出口的块可以在跳转前直接完成 Phi 复制。
             if (optimize && ins.opcode.find("br label %") == 0) {
                 auto edge = phi_edges.find({current_block, ins.opcode.substr(10)});
@@ -403,6 +394,85 @@ class Backend {
             }
             instruction(ins);
         }
+    }
+
+    // 只使用分配完变量后仍空闲的 s 寄存器，不挤掉任何循环变量。
+    // 优先缓存内层循环频繁使用、需要多条指令才能装入的大常量。
+    void cacheConstants(const FunctionIR& fn) {
+        constants.clear();
+        if (saved.size() == 11) return;
+        detail::Graph graph(fn);
+        std::map<std::string, int> score;
+        for (const auto& loop : detail::naturalLoops(graph)) {
+            for (int b : loop.second) {
+                for (const auto& ins : fn.blocks[b]->instructions) {
+                    auto v = words(ins.opcode);
+                    if (v.size() == 5 && v[0] == "icmp") v.erase(v.begin());
+                    if (v.size() != 4 || (v[1] != "i32" && v[1] != "i64")) continue;
+                    for (int i : {2, 3}) {
+                        const auto& x = v[i];
+                        if (x == "0" || x[0] == '%' || x == "ptr") continue;
+                        if (!std::isdigit(static_cast<unsigned char>(x[0])) && x[0] != '-') continue;
+                        long long n = std::stoll(x);
+                        if (n < -2147483648LL || n > 2147483647LL) {
+                            if (v[1] != "i64") continue;
+                        }
+                        bool small = n >= -2048 && n <= 2047;
+                        if (small && i == 3 && v[0] != "mul" && v[0] != "icmp") continue;
+                        score[x] += small ? 1 : 4;
+                    }
+                }
+            }
+        }
+        std::vector<std::pair<int, std::string>> ranked;
+        for (const auto& item : score) ranked.push_back({item.second, item.first});
+        std::sort(ranked.begin(), ranked.end());
+        for (int i = 1; i <= 11 && !ranked.empty(); ++i) {
+            std::string reg = "s" + std::to_string(i);
+            if (saved.count(reg)) continue;
+            saved[reg] = 0;
+            constants[ranked.back().second] = reg;
+            ranked.pop_back();
+        }
+    }
+
+    // RV64 上 i32 已经是符号扩展的。只改汇编后端的副本，保留原 IR 的类型。
+    FunctionIR simplifyWidths(const FunctionIR& fn) {
+        detail::Names aliases;
+        uses.clear();
+        static const std::regex name(R"(%[A-Za-z0-9_.$]+)");
+        for (const auto& block : fn.blocks) {
+            for (const auto& ins : block->instructions) {
+                const auto& text = ins.opcode;
+                if (text.find("sext i32 %") == 0) aliases[ins.result] = words(text)[2];
+                for (std::sregex_iterator it(text.begin(), text.end(), name), end; it != end; ++it)
+                    ++uses[it->str()];
+            }
+        }
+        FunctionIR lowered = fn;
+        for (auto& block : lowered.blocks) {
+            auto copy = std::make_shared<BasicBlock>();
+            copy->name = block->name;
+            copy->terminated = block->terminated;
+            auto& code = copy->instructions;
+            for (auto ins : block->instructions) {
+                if (aliases.count(ins.result)) continue;
+                ins.opcode = detail::substitute(ins.opcode, aliases);
+                // sub 的低 32 位直接用 subw 计算，不再额外截断。
+                if (ins.opcode.find("trunc i64 ") == 0 && !code.empty()) {
+                    auto& prev = code.back();
+                    if (prev.opcode.find("sub i64 ") == 0 && uses[prev.result] == 1 &&
+                        ins.opcode == "trunc i64 " + prev.result + " to i32") {
+                        prev.opcode.replace(4, 3, "i32");
+                        prev.result = ins.result;
+                        continue;
+                    }
+                }
+                code.push_back(ins);
+            }
+            block = copy;
+        }
+        return lowered;
     }
 
     void function(const FunctionIR& fn) {
@@ -489,15 +559,6 @@ class Backend {
             }
         }
         if (optimize) {
-            uses.clear();
-            static const std::regex valuePattern(R"(%[A-Za-z0-9_.$]+)");
-            for (const auto& block : fn.blocks) {
-                for (const auto& ins : block->instructions) {
-                    const auto& text = ins.opcode;
-                    for (std::sregex_iterator it(text.begin(), text.end(), valuePattern), end; it != end; ++it)
-                        ++uses[it->str()];
-                }
-            }
             RegisterAllocator allocator;
             for (size_t i = 0; i < fn.parameters.size(); ++i)
                 allocator.argument("%arg" + std::to_string(i));
@@ -533,6 +594,7 @@ class Backend {
                 slots.erase(item.first);
                 if (item.second[0] == 's') saved[item.second] = 0;
             }
+            cacheConstants(fn);
             for (auto& slot : slots) { slot.second = next_slot; next_slot += 8; }
             for (auto& reg : saved) { reg.second = next_slot; next_slot += 8; }
 
@@ -553,11 +615,7 @@ class Backend {
         memory("sd", "s0", frame_size - 16, "sp");
         line("mv s0, sp");
         for (const auto& reg : saved) memory("sd", reg.first, reg.second, "s0");
-        restart.clear();
-        if (optimize && fn.parameters.size() <= 8 && addresses.empty()) {
-            restart = ".Lrestart." + fn.name;
-            output << restart << ":\n";
-        }
+        for (const auto& item : constants) line("li " + item.second + ", " + item.first);
         for (size_t i = 0; i < fn.parameters.size(); ++i) {
             if (i < 8) saveValue("%arg" + std::to_string(i), "a" + std::to_string(i));
             else {
@@ -590,7 +648,10 @@ class Backend {
 public:
     std::string run(const ModuleIR& module, bool enabled) {
         optimize = enabled;
-        for (const auto& fn : module.functions) function(fn);
+        for (const auto& fn : module.functions) {
+            if (optimize) function(simplifyWidths(fn));
+            else function(fn);
+        }
         return optimize ? peephole(output.str()) : output.str();
     }
 };
