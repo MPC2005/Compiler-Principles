@@ -230,6 +230,9 @@ bool bypassJump(FunctionIR& fn) {
             fn.blocks[destination]->instructions.empty() ||
             fn.blocks[destination]->instructions.front().opcode.compare(0, 4, "phi ") == 0) continue;
         from->instructions.back().opcode = "br label %" + fn.blocks[destination]->name;
+        // 跳过中间块后，它可能已不可达。必须先清理，再计算支配关系，
+        // 否则后续优化可能把普通跳转当成循环回边。
+        if (graph.pred[middle].size() == 1 && middle != 0) prune(fn);
         return true;
     }
     return false;
@@ -329,7 +332,6 @@ bool removeDeadLoops(FunctionIR& fn) {
     if (fn.blocks.size() < 2) return false;
     detail::Graph graph(fn);
     const auto loops = detail::naturalLoops(graph);
-    const std::regex label(R"(label %([A-Za-z0-9_.$]+))");
     for (const auto& entry : loops) {
         const int head = entry.first;
         const detail::Set& members = entry.second;
@@ -343,29 +345,29 @@ bool removeDeadLoops(FunctionIR& fn) {
             for (const auto& ins : fn.blocks[b]->instructions) {
                 if (!ins.result.empty()) defs.insert(ins.result);
                 if (!ins.result.empty() && !removable(ins)) observable = true;
-                if (ins.result.empty() && b != head && ins.opcode.compare(0, 3, "br ") != 0) observable = true;
+                if (ins.result.empty() && ins.opcode.compare(0, 3, "br ") != 0) observable = true;
             }
             for (int s : graph.succ[b]) if (!members.count(s)) exits.insert(s);
         }
         if (observable || exits.size() != 1) continue;
         const int exit = *exits.begin();
+        // 出口的 Phi 可能依赖从哪条边离开循环。不能直接改成从循环外进入。
+        const auto& exitCode = fn.blocks[exit]->instructions;
+        if (!exitCode.empty() && exitCode.front().opcode.compare(0, 4, "phi ") == 0) continue;
         bool escapes = false;
         for (size_t i = 0; i < fn.blocks.size() && !escapes; ++i) if (!members.count(static_cast<int>(i)))
             for (const auto& ins : fn.blocks[i]->instructions)
                 for (auto it = std::sregex_iterator(ins.opcode.begin(), ins.opcode.end(), valuePattern); it != std::sregex_iterator(); ++it)
                     if (defs.count(it->str())) { escapes = true; break; }
         if (escapes) continue;
+        // 按完整标签改写，避免把 %opt.10 当作 %opt.1 一起替换。
+        Names redirect;
+        redirect["%" + fn.blocks[head]->name] = "%" + fn.blocks[exit]->name;
         for (int p : outsidePred) {
             auto& term = fn.blocks[p]->instructions.back().opcode;
-            std::string from = "label %" + fn.blocks[head]->name;
-            std::string to = "label %" + fn.blocks[exit]->name;
-            size_t pos = 0;
-            while ((pos = term.find(from, pos)) != std::string::npos) { term.replace(pos, from.size(), to); pos += to.size(); }
+            term = substitute(term, redirect);
         }
-        fn.blocks.erase(std::remove_if(fn.blocks.begin(), fn.blocks.end(), [&](const std::shared_ptr<BasicBlock>& b) {
-            int i = 0; while (i < static_cast<int>(fn.blocks.size()) && fn.blocks[i].get() != b.get()) ++i;
-            return members.count(i) != 0;
-        }), fn.blocks.end());
+        prune(fn);
         return true;
     }
     return false;

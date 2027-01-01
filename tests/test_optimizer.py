@@ -206,6 +206,40 @@ if(x) y=(x+7)*2; else y=(x+7)*3; return a+y;}'''
         self.assertIn('%left ]', ir)
         self.assertIn('%right ]', ir)
 
+    def test_inline_chain_preserves_loop_counter(self):
+        source = """int inc(int x) { return x + 1; }
+        int main() {
+            int s = 0; int j = 0;
+            while (j < 5) {
+                s = inc(s); s = inc(s); s = inc(s);
+                j = j + 1;
+            }
+            return s;
+        }"""
+        self.assertEqual(execute(compile_program(source, '-asm', '-opt')), (15, []))
+
+    def test_nested_loop_after_multiple_inlines(self):
+        calls = ''.join(f's = s + f(a + i, b + {k});' for k in range(8))
+        source = """int f(int x, int y) { return (x * 317 + y) % 10007; }
+        int main() {
+            int n = getint(); int a = getint(); int b = getint();
+            int i = 0; int s = 0;
+            while (i < n) {
+                int j = 0;
+                while (j < 5) {
+                    """ + calls + """
+                    j = j + 1;
+                }
+                i = i + 1;
+            }
+            putint(s); return 0;
+        }"""
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for n in (0, 1, 4):
+            inputs = (n, 317, 11)
+            self.assertEqual(execute(opt, inputs), execute(base, inputs))
+
     def test_loop_invariant_and_phi_simplification(self):
         source = 'int main(){int n=getint(); int i=0; int sum=0; while(i<3){sum=sum+(n+2); i=i+1;} return sum;}'
         ir = compile_program(source, '-ir', '-opt')
