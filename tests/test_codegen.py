@@ -136,9 +136,37 @@ int main() { return ten(1,2,3,4,5,6,7,8,9,10); }''', 55)
 
     def test_phi_edge_and_parallel_copy(self):
         for args, expected in [([], 5), (['cycle'], 21)]:
-            result = subprocess.run([str(PHI_FIXTURE), *args], text=True,
-                                    capture_output=True, check=True)
-            self.assertEqual(execute(result.stdout), (expected, []))
+            for flags in ([], ['-opt']):
+                result = subprocess.run([str(PHI_FIXTURE), *args, *flags], text=True,
+                                        capture_output=True, check=True)
+                self.assertEqual(execute(result.stdout), (expected, []))
+
+    def test_register_pressure_across_calls(self):
+        names = ['x' + str(i) for i in range(20)]
+        source = ('int main(){' + ''.join('int ' + x + '=getint();' for x in names)
+                  + 'putint(7);return ' + '+'.join(names) + ';}')
+        asm = compile_source(source, '-opt')
+        self.assertIn('sd s11,', asm)
+        self.assertIn('ld s11,', asm)
+        self.assertIn('sw ', asm)
+        self.assertEqual(execute(asm, range(20)), (190, [7]))
+
+    def test_register_arithmetic(self):
+        asm = compile_source('int main(){int x=getint();return x+17;}', '-opt')
+        self.assertIn('addiw ', asm)
+        self.assertNotRegex(asm, r'\b(lw|sw)\b')
+        self.assertNotRegex(asm, r'j (\S+)\n\1:')
+        self.assertEqual(execute(asm, [2147483647]), (-2147483632, []))
+
+    def test_loop_live_across_recursive_call(self):
+        self.check_program("""int f(int x){
+            if(x<2)return x;
+            int y=f(x-1);
+            return y+f(x-2);
+        }
+        int main(){int i=0;int s=0;
+            while(i<8){s=s+f(i);i=i+1;}
+            return s;}""", 33)
 
     def test_invalid_asm_has_no_stdout_or_tree_file(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -45,5 +45,5 @@ int main(int argc, char** argv) {
         fn.blocks = {entry, other, join};
     }
     module.functions.push_back(fn);
-    std::cout << generateAssembly(module);
+    std::cout << generateAssembly(module, argc > 1 && std::string(argv[argc-1]) == "-opt");
 }

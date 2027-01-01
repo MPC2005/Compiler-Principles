@@ -759,7 +759,7 @@ int main(int argc, char** argv) {
         try {
             toyir::ModuleIR module = toyir::generateModule(functions);
             if (optimize) toyir::optimizeModule(module);
-            std::cout << (irMode ? module.toString() : toyir::generateAssembly(module));
+            std::cout << (irMode ? module.toString() : toyir::generateAssembly(module, optimize));
             return 0;
         } catch (const std::exception& error) {
             std::cerr << "codegen error: " << error.what() << "\n";

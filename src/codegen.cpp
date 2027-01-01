@@ -1,4 +1,5 @@
 #include "codegen.h"
+#include "registers.h"
 
 #include <algorithm>
 #include <cctype>
@@ -25,7 +26,34 @@ std::vector<std::string> words(const std::string& text) {
     return result;
 }
 
+// 只检查紧邻的两行，标签和函数调用自然会隔开匹配窗口。
+std::string peephole(const std::string& assembly) {
+    std::istringstream input(assembly);
+    std::ostringstream output;
+    std::string previous, current;
+    while (std::getline(input, current)) {
+        if (previous.find("    j ") == 0 && current == previous.substr(6) + ":")
+            previous.clear();
+        if (current.find("    mv ") == 0) {
+            auto v = words(current);
+            if (v[1] == v[2] || previous == "    mv " + v[2] + ", " + v[1])
+                continue;
+        }
+        // lw 后立即把同一值写回原栈槽，内存不会改变。
+        if (current.find("    sw ") == 0 && current.find("(s0)") != std::string::npos &&
+            previous == "    lw " + current.substr(7))
+            continue;
+        if (!previous.empty()) output << previous << '\n';
+        previous = current;
+    }
+    if (!previous.empty()) output << previous << '\n';
+    return output.str();
+}
+
 class Backend {
+    bool optimize;
+    std::map<std::string, std::string> regs;
+    std::map<std::string, int> saved;
     std::ostringstream output;
     std::map<std::string, int> slots;
     std::set<std::string> addresses;
@@ -84,19 +112,28 @@ class Backend {
     void loadValue(const std::string& value, const std::string& reg, bool wide = false) {
         if (!value.empty() && value[0] == '%') {
             if (addresses.count(value)) throw std::runtime_error("address used as integer: " + value);
+            if (regs.count(value)) {
+                if (regs.at(value) != reg) line("mv " + reg + ", " + regs.at(value));
+                return;
+            }
             memory(wide_values.count(value) ? "ld" : "lw", reg, slot(value), "s0");
         } else {
             if (value.empty()) throw std::runtime_error("empty integer operand");
             size_t consumed = 0;
-            try { std::stoll(value, &consumed, 10); }
+            long long number;
+            try { number = std::stoll(value, &consumed, 10); }
             catch (const std::exception&) { throw std::runtime_error("invalid integer: " + value); }
             if (consumed != value.size()) throw std::runtime_error("invalid integer: " + value);
             line("li " + reg + ", " + value);
-            if (!wide) line("addiw " + reg + ", " + reg + ", 0");
+            if (!wide && (!optimize || number < -2147483648LL || number > 2147483647LL)) line("addiw " + reg + ", " + reg + ", 0");
         }
     }
     void saveValue(const std::string& value, const std::string& reg) {
         if (addresses.count(value)) throw std::runtime_error("cannot overwrite address: " + value);
+        if (regs.count(value)) {
+            if (regs.at(value) != reg) line("mv " + regs.at(value) + ", " + reg);
+            return;
+        }
         memory(wide_values.count(value) ? "sd" : "sw", reg, slot(value), "s0");
     }
     int addressSlot(const std::string& value) const {
@@ -134,6 +171,28 @@ class Backend {
         adjustSp(stack_bytes);
         if (!ins.result.empty()) saveValue(ins.result, "a0");
     }
+    std::string operand(const std::string& value, const std::string& scratch, bool wide) {
+        if (regs.count(value)) return regs.at(value);
+        if (optimize && value == "0") return "zero";
+        loadValue(value, scratch, wide);
+        return scratch;
+    }
+
+    void binaryOp(const Instruction& ins, const std::vector<std::string>& v,
+                  const std::string& op, bool wide) {
+        std::string left = operand(v[2], "t0", wide);
+        std::string dest = regs.count(ins.result) ? regs.at(ins.result) : "t2";
+        // 小常量直接编码到指令里，省去一次 li。
+        if (optimize && op == "addw" && v[3][0] != '%' &&
+            std::stoll(v[3]) >= -2048 && std::stoll(v[3]) <= 2047) {
+            line("addiw " + dest + ", " + left + ", " + v[3]);
+        } else {
+            std::string right = operand(v[3], "t1", wide);
+            line(op + " " + dest + ", " + left + ", " + right);
+        }
+        saveValue(ins.result, dest);
+    }
+
     void instruction(const Instruction& ins) {
         const auto v = words(ins.opcode);
         if (v.empty()) throw std::runtime_error("empty instruction");
@@ -166,8 +225,8 @@ class Backend {
         }
         if (op == "br" && v.size() == 7 && v[1] == "i1" &&
             v[3] == "label" && v[5] == "label") {
-            loadValue(v[2], "t0");
-            line("bnez t0, " + target(v[4]));
+            std::string condition = operand(v[2], "t0", false);
+            line("bnez " + condition + ", " + target(v[4]));
             const std::string destination = target(v[6]);
             if (destination != next_block) line("j " + destination);
             return;
@@ -175,8 +234,7 @@ class Backend {
         if (op == "call") { call(ins, v); return; }
         if (op == "zext" && v.size() == 5 && v[1] == "i1" &&
             v[3] == "to" && (v[4] == "i32" || v[4] == "i64")) {
-            loadValue(v[2], "t0");
-            saveValue(ins.result, "t0");
+            saveValue(ins.result, operand(v[2], "t0", false));
             return;
         }
         if ((op == "sext" || op == "trunc") && v.size() == 5 && v[3] == "to" &&
@@ -209,10 +267,7 @@ class Backend {
         };
         auto operation = binary.find(op);
         if (operation != binary.end() && v.size() == 4 && v[1] == "i32") {
-            loadValue(v[2], "t0");
-            loadValue(v[3], "t1");
-            line(operation->second + " t2, t0, t1");
-            saveValue(ins.result, "t2");
+            binaryOp(ins, v, operation->second, false);
             return;
         }
         static const std::map<std::string, std::string> binary64 = {
@@ -221,14 +276,23 @@ class Backend {
         };
         auto operation64 = binary64.find(op);
         if (operation64 != binary64.end() && v.size() == 4 && v[1] == "i64") {
-            loadValue(v[2], "t0", true);
-            loadValue(v[3], "t1", true);
-            line(operation64->second + " t2, t0, t1");
-            saveValue(ins.result, "t2");
+            binaryOp(ins, v, operation64->second, true);
             return;
         }
         throw std::runtime_error("unsupported IR instruction in " + function_name + ": " + ins.opcode);
     }
+    // 顺序复制时，前面的写入不能破坏后面仍要读取的值。
+    bool needsStaging(const Edge& edge) const {
+        std::set<std::string> written;
+        for (const auto& copy : edge.copies) {
+            if (regs.count(copy.source) && written.count(regs.at(copy.source))) return true;
+            if (!regs.count(copy.source) && written.count(copy.source)) return true;
+            // 每个溢出值独占一个栈槽，可以用它的名字代表该位置。
+            written.insert(regs.count(copy.destination) ? regs.at(copy.destination) : copy.destination);
+        }
+        return false;
+    }
+
     void function(const FunctionIR& fn) {
         function_name = fn.name;
         epilogue = ".L" + fn.name + "_epilogue";
@@ -312,12 +376,45 @@ class Backend {
                     throw std::runtime_error("phi predecessors do not match control flow");
             }
         }
+        if (optimize) {
+            RegisterAllocator allocator;
+            for (size_t i = 0; i < fn.parameters.size(); ++i)
+                allocator.argument("%arg" + std::to_string(i));
+            for (const auto& block : fn.blocks)
+                for (const auto& ins : block->instructions)
+                    allocator.instruction(block->name, ins.result, words(ins.opcode));
+            for (const auto& edge : phi_edges)
+                for (const auto& copy : edge.second.copies)
+                    allocator.phiInput(edge.second.predecessor, copy.source);
+            regs = allocator.allocate(cfg_predecessors, addresses);
+
+            // 重新紧凑排列栈帧，只给局部地址、溢出值和用过的 s 寄存器留空间。
+            next_slot = 0;
+            saved.clear();
+            for (const auto& item : regs) {
+                slots.erase(item.first);
+                if (item.second[0] == 's') saved[item.second] = 0;
+            }
+            for (auto& slot : slots) { slot.second = next_slot; next_slot += 8; }
+            for (auto& reg : saved) { reg.second = next_slot; next_slot += 8; }
+
+            // 不同边不会同时执行，可以共享临时槽。无覆盖风险时直接复制。
+            int base = next_slot;
+            for (auto& item : phi_edges) {
+                auto& copies = item.second.copies;
+                if (!needsStaging(item.second)) continue;
+                int offset = base;
+                for (auto& copy : copies) { copy.temporary = offset; offset += 8; }
+                next_slot = std::max(next_slot, offset);
+            }
+        }
         frame_size = align16(next_slot + 16);
         output << ".text\n.globl " << fn.name << "\n" << fn.name << ":\n";
         adjustSp(-frame_size);
         memory("sd", "ra", frame_size - 8, "sp");
         memory("sd", "s0", frame_size - 16, "sp");
         line("mv s0, sp");
+        for (const auto& reg : saved) memory("sd", reg.first, reg.second, "s0");
         for (size_t i = 0; i < fn.parameters.size(); ++i) {
             if (i < 8) saveValue("%arg" + std::to_string(i), "a" + std::to_string(i));
             else {
@@ -335,17 +432,23 @@ class Backend {
         for (const auto& entry : phi_edges) {
             const auto& edge = entry.second;
             output << edge.label << ":\n";
-            for (const auto& copy : edge.copies) {
-                loadValue(copy.source, "t0");
-                memory("sw", "t0", copy.temporary, "s0");
-            }
-            for (const auto& copy : edge.copies) {
-                memory("lw", "t0", copy.temporary, "s0");
-                saveValue(copy.destination, "t0");
+            if (optimize && !needsStaging(edge)) {
+                for (const auto& copy : edge.copies)
+                    saveValue(copy.destination, operand(copy.source, "t0", false));
+            } else {
+                for (const auto& copy : edge.copies) {
+                    loadValue(copy.source, "t0");
+                    memory("sw", "t0", copy.temporary, "s0");
+                }
+                for (const auto& copy : edge.copies) {
+                    memory("lw", "t0", copy.temporary, "s0");
+                    saveValue(copy.destination, "t0");
+                }
             }
             line("j .L" + fn.name + "_" + edge.destination);
         }
         output << epilogue << ":\n";
+        for (const auto& reg : saved) memory("ld", reg.first, reg.second, "s0");
         memory("ld", "ra", frame_size - 8, "s0");
         memory("ld", "t0", frame_size - 16, "s0");
         line("mv sp, s0");
@@ -354,13 +457,14 @@ class Backend {
         line("ret");
     }
 public:
-    std::string run(const ModuleIR& module) {
+    std::string run(const ModuleIR& module, bool enabled) {
+        optimize = enabled;
         for (const auto& fn : module.functions) function(fn);
-        return output.str();
+        return optimize ? peephole(output.str()) : output.str();
     }
 };
 }
-std::string generateAssembly(const ModuleIR& module) { return Backend().run(module); }
+std::string generateAssembly(const ModuleIR& module, bool optimize) { return Backend().run(module, optimize); }
 bool writeAssembly(const ModuleIR& module, const std::string& path) {
     const std::string assembly = generateAssembly(module);
     std::ofstream out(path);
