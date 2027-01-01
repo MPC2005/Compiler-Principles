@@ -572,6 +572,11 @@ class Backend {
                 if (!visited.insert(block->name).second) return;
                 if (!block->instructions.empty()) {
                     auto end = words(block->instructions.back().opcode);
+                    // 展开循环的出口直接衔接剩余迭代的 Phi。逆后序中先排主循环，
+                    // 避免两段不会同时执行的循环把彼此的寄存器一直占住。
+                    if (end.size() == 7 && end[0] == "br" &&
+                        phi_edges.count({block->name, end[6].substr(1)}))
+                        visit(byName.at(end[6].substr(1)));
                     for (size_t i = 1; i < end.size(); ++i)
                         if (end[i-1] == "label") visit(byName.at(end[i].substr(1)));
                 }

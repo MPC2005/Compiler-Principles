@@ -206,6 +206,64 @@ if(x) y=(x+7)*2; else y=(x+7)*3; return a+y;}'''
         self.assertIn('%left ]', ir)
         self.assertIn('%right ]', ir)
 
+    def test_tail_helper_in_outer_loop(self):
+        source = """int f(int n,int a,int b){
+            if(n<=0)return a;
+            return f(n-1,(a*3+b)%10007,b);
+        }
+        int main(){int n=getint();int x=getint();int b=getint();int i=0;
+            while(i<n){x=f(24,x,b);i=i+1;}
+            return x;
+        }"""
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        self.assertNotIn('call f', opt)
+        for inputs in [(0,9,5),(1,17,19),(17,703,19),(5,-22,3)]:
+            self.assertEqual(execute(opt,inputs),execute(base,inputs))
+
+    def test_countdown_tail_loop_batches(self):
+        for stop in ('n<=0', 'n==0'):
+            source = """int f(int n,int a,int b){
+                if(STOP)return a;
+                return f(n-1,b,(a+3*b+n)%10007);
+            }
+            int main(){return f(getint(),703,19);}""".replace('STOP',stop)
+            base = compile_program(source, '-asm')
+            opt = compile_program(source, '-asm', '-opt')
+            self.assertIn('icmp sgt i32', compile_program(source, '-ir', '-opt'))
+            for n in range(-2 if stop == 'n<=0' else 0, 23):
+                self.assertEqual(execute(opt, (n,)), execute(base, (n,)))
+
+    def test_multiple_derived_indices(self):
+        for start, condition in [(0,'i<32'), (0,'i<35'), (1,'i<=32'), (1,'i<=33')]:
+            source = """int main(){
+                int a=getint(); int b=getint(); int i=START; int s=0;
+                while(COND){
+                    s=(s+(i*3+a)+(b+i*5)+(i*7)+i*10)%1000003;
+                    i=i+1;
+                }
+                putint(i);return s;
+            }""".replace('START', str(start)).replace('COND', condition)
+            base = compile_program(source, '-asm')
+            opt = compile_program(source, '-asm', '-opt')
+            for args in [(317,37), (-123,17), (2147483647,-31)]:
+                self.assertEqual(execute(opt, args), execute(base, args))
+
+    def test_remainder_fast_path_and_fallback(self):
+        for bound in (32,35):
+            source = """int main(){
+                int step=getint(); int base=getint(); int i=0; int s=0;
+                while(i<BOUND){s=s+(i*step+base)%1024; i=i+1;}
+                putint(i);return s;
+            }""".replace('BOUND',str(bound))
+            base = compile_program(source, '-asm')
+            opt = compile_program(source, '-asm', '-opt')
+            for args in [(317,37), (-2,62), (-2,61), (0,-1), (0,0),
+                         (1,2147483616), (1,2147483617), (2147483647,1),
+                         (-2147483648, 0), (1073741824, -2147483648)]:
+                with self.subTest(bound=bound,args=args):
+                    self.assertEqual(execute(opt, args), execute(base, args))
+
     def test_unroll_boundaries_and_affine_index(self):
         source = """int main() {
             int n=getint(); int a=getint(); int b=getint();

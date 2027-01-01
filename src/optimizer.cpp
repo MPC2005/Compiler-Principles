@@ -403,6 +403,7 @@ void optimizeModule(ModuleIR& module) {
             if (!changed) break;
         }
         optimizeCountedLoops(fn);
+        simplify(fn);
         prune(fn);
         dce(fn);
         layoutBlocks(fn);
