@@ -292,6 +292,9 @@ bool mergeBlocks(FunctionIR& fn) {
 bool removable(const Instruction& ins) {
     if (ins.result.empty()) return false;
     const std::string& op = ins.opcode;
+    // 常量正除数没有除零或 INT_MIN / -1 风险。
+    static const std::regex safeRem(R"(^srem i32 [^,]+, [1-9][0-9]*$)");
+    if (op.compare(0, 5, "srem ") == 0) return std::regex_match(op, safeRem);
     return op == "alloca i32" || op.compare(0, 4, "add ") == 0 || op.compare(0, 4, "sub ") == 0 ||
         op.compare(0, 4, "mul ") == 0 || op.compare(0, 4, "and ") == 0 || op.compare(0, 3, "or ") == 0 ||
         op.compare(0, 4, "xor ") == 0 || op.compare(0, 4, "shl ") == 0 || op.compare(0, 5, "lshr ") == 0 ||

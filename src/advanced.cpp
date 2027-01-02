@@ -165,7 +165,7 @@ bool licm(FunctionIR& fn) {
     }
     return changed;
 }
-bool strength(FunctionIR& fn) {
+bool strength(FunctionIR& fn, bool finish = false) {
     // 如果余数只用于判断是否整除，就不需要计算负余数的符号。
     std::set<std::string> needsExactValue;
     static const std::regex zeroTest(R"(^icmp (eq|ne) i32 %[^,]+, 0$)");
@@ -239,6 +239,11 @@ bool strength(FunctionIR& fn) {
                     }
                     changed = true;
                 } else if (d != 0 && d != 1 && d != -1 && d >= -2147483648LL && d <= 2147483647LL) {
+                    // 先保留取余的语义，循环展开合并之后再用乘法替代除法。
+                    if (!finish && operation == "srem" && d > 1) {
+                        out.push_back(ins);
+                        continue;
+                    }
                     // 用略大于 1/|d| 的定点数做乘法。位数足够时，误差小于
                     // 1/|d|，不会跨过下一个整数。负数向下取整后再加 1。
                     const long long magnitude = d < 0 ? -d : d;
@@ -563,6 +568,145 @@ std::string guardSign(BasicBlock& before, const LoopValue& v, const std::string&
     return emit("mul i32 " + limit + ", " + ok);
 }
 
+// s = (s + term) % d：只有中途的余数无人读取，且四次累加都
+// 非负、不会溢出时，才可将前三次取余推迟到第四次一起做。
+Map groupedSums(const std::vector<Instruction>& code, const std::vector<LoopValue>& values,
+                const std::set<std::string>& zeroSigns, BasicBlock& before,
+                std::string& limit, std::set<std::string>& names, int& counter) {
+    std::map<std::string, int> uses;
+    for (const auto& v : values) ++uses[v.next];
+    for (const auto& ins : code)
+        for (std::sregex_iterator it(ins.opcode.begin(), ins.opcode.end(), valueRx), end; it != end; ++it)
+            ++uses[it->str()];
+
+    // 只记录能够证明落在 [0, upper] 内的项，包括符号修正已为零的掩码。
+    std::map<std::string, long long> upper;
+    for (const auto& sign : zeroSigns) upper[sign] = 0;
+    // 固定上限时，正步长归纳变量的最大值可由初值和总步数估计。
+    // 对运行时初值暂按无符号 16 位估计，启用优化前统一验证。
+    std::set<std::string> checkInitial;
+    if (limit[0] != '%') {
+        for (const auto& v : values) for (const auto& ins : code) {
+            std::string prefix = "add i32 " + v.name + ", ";
+            if (ins.result != v.next || ins.opcode.find(prefix) != 0) continue;
+            auto step = ins.opcode.substr(prefix.size());
+            if (step[0] == '%' || std::stoll(step) < 0) continue;
+            long long base = v.initial[0] == '%' ? 65535 : std::stoll(v.initial);
+            if (base < 0) continue;
+            long long last = base + std::stoll(limit) * std::stoll(step);
+            if (last >= (1LL << 28)) continue;
+            upper[v.name] = last;
+            if (v.initial[0] == '%') checkInitial.insert(v.initial);
+        }
+    }
+    auto emit = [&](const std::string& op) {
+        auto id = fresh(names, counter);
+        before.instructions.push_back({id, op});
+        return id;
+    };
+    Map sums, skip;
+    std::map<std::string, long long> added;
+    static const std::regex binary(R"(^(and|sub|add) i32 ([^,]+), (.+)$)");
+    for (const auto& ins : code) {
+        std::smatch m;
+        if (std::regex_match(ins.opcode, m, binary)) {
+            std::string op = m[1], x = m[2], y = m[3];
+            if (op == "and" && y[0] != '%' && std::stoll(y) >= 0)
+                upper[ins.result] = upper.count(x) && upper[x] == 0 ? 0 : std::stoll(y);
+            if (op == "sub" && upper.count(x) && upper.count(y) && upper[y] == 0)
+                upper[ins.result] = upper[x];
+            if (op == "add" && uses[ins.result] == 1) {
+                if (upper.count(x)) std::swap(x, y);
+                if (upper.count(y) && added[x] + upper[y] < (1LL << 28)) {
+                    sums[ins.result] = sums.count(x) ? sums.at(x) : x;
+                    added[ins.result] = added[x] + upper[y];
+                }
+            }
+        }
+        if (!std::regex_match(ins.opcode, m, divRx) || m[1] != "srem" ||
+            std::stoll(m[3]) > (1LL << 30) || !sums.count(m[2])) continue;
+        for (const auto& v : values) {
+            if (v.next != ins.result || sums.at(m[2]) != v.name ||
+                uses[v.name] != 1 || uses[v.next] != 1) continue;
+            // 每组开始时 s < 2^30，四个加数各小于 2^28。首组单独检查。
+            if (v.initial[0] == '%') {
+                auto high = emit("ashr i32 " + v.initial + ", 30");
+                auto ok = emit("icmp eq i32 " + high + ", 0");
+                auto flag = emit("zext i1 " + ok + " to i32");
+                limit = emit("mul i32 " + limit + ", " + flag);
+            } else if (std::stoll(v.initial) < 0 || std::stoll(v.initial) >= (1LL << 30)) continue;
+            skip[v.next] = m[2];
+        }
+    }
+    if (!skip.empty() && !checkInitial.empty()) {
+        std::string bits = *checkInitial.begin();
+        for (const auto& value : checkInitial)
+            if (value != bits) bits = emit("or i32 " + bits + ", " + value);
+        auto high = emit("ashr i32 " + bits + ", 16");
+        auto ok = emit("icmp eq i32 " + high + ", 0");
+        auto flag = emit("zext i1 " + ok + " to i32");
+        limit = emit("mul i32 " + limit + ", " + flag);
+    }
+    return skip;
+}
+
+// 倒计数循环中，若唯一的状态更新为 x = (k*x + b) % d，
+// 连续四次可写为 (k^4*x + (1+k+k^2+k^3)*b) % d。
+// 只替换展开段，原来的循环仍负责处理不满足范围检查的输入。
+void combineRecurrence(std::vector<Instruction>& code, const std::vector<LoopValue>& values,
+                       const std::string& index, const std::string& increment,
+                       BasicBlock& before, std::string& limit, std::set<std::string>& names, int& counter) {
+    if (values.size() != 2) return;
+    const auto& x = values[values[0].name == index ? 1 : 0];
+    std::vector<Instruction> ops;
+    for (const auto& ins : code)
+        if (!ins.result.empty() && ins.result != increment) ops.push_back(ins);
+    if (ops.size() < 3 || ops.size() > 4 || ops.back().result != x.next) return;
+    std::smatch m;
+    if (!std::regex_match(ops.back().opcode, m, divRx) || m[1] != "srem" ||
+        m[2] != ops[ops.size()-2].result || std::stoll(m[3]) > 65536) return;
+    int k;
+    static const std::regex scale(R"(^(shl|mul) i32 ([^,]+), ([1-9])$)");
+    if (!std::regex_match(ops[0].opcode, m, scale) || m[2] != x.name) return;
+    k = std::stoi(m[3]);
+    if (m[1] == "shl") k = 1 << k;
+    if (ops.size() == 4) {
+        if (ops[1].opcode != "add i32 " + ops[0].result + ", " + x.name) return;
+        ++k;
+    }
+    if (k > 9) return;
+    const auto& add = ops[ops.size()-2];
+    std::string prefix = "add i32 " + ops[ops.size()-3].result + ", ";
+    if (add.opcode.find(prefix) != 0) return;
+    std::string b = add.opcode.substr(prefix.size());
+    if (b == index || b == x.name) return;
+    for (const auto& ins : code) if (ins.result == b) return;
+
+    // 0 <= x,b < 2^16 且 k <= 9 时，四步最大值为 7381 * 65535。
+    // 之后每组的 x 都是余数。检查失败时让倒计数上限为 INT_MAX。
+    auto emit = [&](const std::string& op) {
+        auto id = fresh(names, counter);
+        before.instructions.push_back({id, op});
+        return id;
+    };
+    auto bits = emit("or i32 " + x.initial + ", " + b);
+    auto high = emit("ashr i32 " + bits + ", 16");
+    auto bad = emit("icmp ne i32 " + high + ", 0");
+    auto flag = emit("zext i1 " + bad + " to i32");
+    auto extra = emit("mul i32 " + flag + ", 2147483644");
+    limit = emit("add i32 " + extra + ", 3");
+    auto bias = emit("mul i32 " + b + ", " + std::to_string(1+k+k*k+k*k*k));
+    auto product = ops[0];
+    product.opcode = "mul i32 " + x.name + ", " + std::to_string(k*k*k*k);
+    auto sum = add;
+    sum.opcode = "add i32 " + product.result + ", " + bias;
+    for (const auto& ins : code) if (ins.result == increment) {
+        auto step = ins;
+        code = {step, product, sum, ops.back(), code.back()};
+        return;
+    }
+}
+
 // 单个纯计算块组成的循环。除正向计数外，也处理尾递归常用的倒计数。
 void unrollFour(BasicBlock& before, BasicBlock& head, BasicBlock& body, FunctionIR& fn,
                 std::set<std::string>& names, int& counter) {
@@ -571,8 +715,12 @@ void unrollFour(BasicBlock& before, BasicBlock& head, BasicBlock& body, Function
     if (h.size() < 6 || h.size() > 9 || code.size() < 3 || code.size() > 36) return;
     if (before.instructions.back().opcode != "br label %" + head.name ||
         code.back().opcode != "br label %" + head.name) return;
-    for (size_t i = 0; i+1 < code.size(); ++i)
-        if (!std::regex_match(code[i].opcode, pureRx)) return;
+    for (size_t i = 0; i+1 < code.size(); ++i) {
+        if (std::regex_match(code[i].opcode, pureRx)) continue;
+        std::smatch rem;
+        if (!std::regex_match(code[i].opcode, rem, divRx) ||
+            rem[1] != "srem" || std::stoll(rem[3]) <= 1) return;
+    }
 
     size_t count = h.size()-4;
     static const std::regex compare(R"(^icmp (slt|sle|sgt|sge|eq|ne) i32 (%[^,]+), ([^ ]+)$)");
@@ -663,6 +811,11 @@ void unrollFour(BasicBlock& before, BasicBlock& head, BasicBlock& body, Function
             }
         }
     }
+    Map skip;
+    if (!down) skip = groupedSums(code, values, zeroSigns, before, limit, names, counter);
+    auto expanded = code;
+    if (down) combineRecurrence(expanded, values, index, increment, before, limit, names, counter);
+    const bool combined = down && limit != "3";
     before.instructions.push_back({"", "br label %" + test->name});
 
     Map first;
@@ -670,8 +823,13 @@ void unrollFour(BasicBlock& before, BasicBlock& head, BasicBlock& body, Function
     Map current = first;
     for (int round = 0; round < 4; ++round) {
         Map renamed = current;
-        for (size_t j = 0; j+1 < code.size(); ++j) {
-            const auto& ins = code[j];
+        for (size_t j = 0; j+1 < expanded.size(); ++j) {
+            const auto& ins = expanded[j];
+            if (combined && round < 3 && ins.result != increment) continue;
+            if (round < 3 && skip.count(ins.result)) {
+                renamed[ins.result] = renamed.at(skip.at(ins.result));
+                continue;
+            }
             if (zeroSigns.count(ins.result)) {
                 renamed[ins.result] = "0";
                 continue;
@@ -685,7 +843,10 @@ void unrollFour(BasicBlock& before, BasicBlock& head, BasicBlock& body, Function
             renamed[ins.result] = result;
         }
         // 先算好这一轮所有结果，再同时更新下一轮的输入，支持变量交换。
-        for (const auto& v : values) current[v.name] = renameOnce(v.next, renamed);
+        for (const auto& v : values) {
+            if (combined && round < 3 && v.name != index) continue;
+            current[v.name] = renameOnce(v.next, renamed);
+        }
     }
     batch->instructions.push_back({"", "br label %" + test->name});
     std::vector<Instruction> tail;
@@ -726,6 +887,7 @@ void optimizeCountedLoops(FunctionIR& fn) {
         if (before < 0 || body < 0 || body == head || graph.pred[body].size() != 1) continue;
         unrollFour(*fn.blocks[before], *fn.blocks[head], *fn.blocks[body], fn, names, counter);
     }
+    strength(fn, true);
 }
 
 void layoutBlocks(FunctionIR& fn) {

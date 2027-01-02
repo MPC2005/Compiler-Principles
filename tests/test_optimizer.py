@@ -221,6 +221,23 @@ if(x) y=(x+7)*2; else y=(x+7)*3; return a+y;}'''
         for inputs in [(0,9,5),(1,17,19),(17,703,19),(5,-22,3)]:
             self.assertEqual(execute(opt,inputs),execute(base,inputs))
 
+    def test_grouped_affine_tail_recurrence(self):
+        source = """int f(int n,int x,int b){
+            if(n<=0)return x;
+            return f(n-1,(x*3+b)%10007,b);
+        }
+        int main(){int n=getint();int x=getint();int b=getint();
+            putint(f(n,x,b));return 0;}"""
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        self.assertIn(', 81', compile_program(source, '-ir', '-opt'))
+        for n in (-1, 0, 1, 3, 4, 5, 8, 19, 24):
+            for x,b in [(703,19), (65535,65535), (65536,1), (-1,3),
+                        (7,-5), (2147483647,3), (1,-2147483648)]:
+                with self.subTest(n=n, x=x, b=b):
+                    args = (n,x,b)
+                    self.assertEqual(execute(opt, args), execute(base, args))
+
     def test_countdown_tail_loop_batches(self):
         for stop in ('n<=0', 'n==0'):
             source = """int f(int n,int a,int b){
@@ -281,6 +298,43 @@ if(x) y=(x+7)*2; else y=(x+7)*3; return a+y;}'''
                 inputs = (n, step, bias)
                 with self.subTest(inputs=inputs):
                     self.assertEqual(execute(opt, inputs), execute(base, inputs))
+
+    def test_grouped_remainders_and_signed_fallback(self):
+        source = """int main(){
+            int s=getint(); int i=0; int n=getint();
+            while(i<n){s=(s+(i*317+37)%1024)%10007; i=i+1;}
+            putint(s);return i;
+        }"""
+        ir = compile_program(source, '-ir', '-opt')
+        # One remainder per batch and one in the scalar fallback.
+        self.assertEqual(ir.count(', 10007\n'), 2)
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for s in (-2147483648, -10007, -5, 0, 9999, 2**30-1, 2**30, 2147483647):
+            for n in (-1, 0, 3, 4, 5, 8, 19, 63):
+                with self.subTest(s=s, n=n):
+                    self.assertEqual(execute(opt, (s,n)), execute(base, (s,n)))
+
+    def test_grouped_linear_terms(self):
+        source = """int main(){
+            int a=getint(); int b=getint(); int s=0; int i=0;
+            while(i<67){s=(s+(i*3+a)+(i*5+b))%101; i=i+1;}
+            putint(s);return i;
+        }"""
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for args in [(317,37), (65535,65535), (-3,1), (2147483647,19)]:
+            self.assertEqual(execute(opt, args), execute(base, args))
+
+    def test_intermediate_remainders_observed(self):
+        source = """int main(){
+            int s=0; int total=0; int i=0;
+            while(i<35){s=(s+(i*317+37)%1024)%101; total=total+s; i=i+1;}
+            putint(total);return s;
+        }"""
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        self.assertEqual(execute(opt), execute(base))
 
     def test_fixed_bound_with_and_without_remainder(self):
         for bound in (16, 17, 18, 19, 64):
