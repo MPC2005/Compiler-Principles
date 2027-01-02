@@ -13,6 +13,81 @@ def compile_program(source, *options):
                               capture_output=True, cwd=directory, check=True).stdout
 
 class OptimizationTest(unittest.TestCase):
+    def test_branch_phi_keeps_other_live_values(self):
+        source = """int main(){
+            int n=getint(); int a=getint(); int b=getint(); int i=0; int s=0;
+            while(i<n){
+                int old=a;
+                if(i%2==0){ a=a+b; b=old; }
+                else { b=b-a; a=old+getint(); }
+                s=s+old+a-b;
+                i=i+1;
+            }
+            putint(a);putint(b);return s;
+        }"""
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for n in (0, 1, 2, 3, 10, 17):
+            args = [n, 7, -9] + list(range(n//2))
+            self.assertEqual(execute(opt, args), execute(base, args))
+
+    def test_remainder_reused_across_both_arms_and_join(self):
+        source = """int main(){
+            int a=getint();int b=getint();int x;
+            if(a>0)x=(a*b+19)%10007+1;
+            else x=(b*a+19)%10007-1;
+            return x+(a*b+19)%10007;
+        }"""
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertEqual(ir.count(', 10007\n'), 1)
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for args in [(317,19), (-317,19), (0,42), (2147483647,-2)]:
+            self.assertEqual(execute(opt, args), execute(base, args))
+
+    def test_invariant_remainder_and_guarded_divisor(self):
+        source = """int main(){
+            int n=getint();int a=getint();int i=0;int s=0;
+            while(i<n){s=s+(a%10007)*i;i=i+1;}
+            if(a!=0 && n%a==0)s=s+1;
+            return s;
+        }"""
+        ir = compile_program(source, '-ir', '-opt')
+        self.assertIn(', 10007\n', ir.split('br label')[0])
+        self.assertIn('srem i32', ir)
+        base = compile_program(source, '-asm')
+        opt = compile_program(source, '-asm', '-opt')
+        for args in [(0,0), (8,0), (21,-7), (35,317)]:
+            self.assertEqual(execute(opt, args), execute(base, args))
+
+    def test_odd_divisibility_and_signed_remainder(self):
+        rng = random.Random(97)
+        for d in (3, 5, 7, 31, 10007, 65537, 2147483647):
+            limit = (2147483647 // d)*d
+            inputs = [0, 1, -1, d, -d, limit, -limit, limit-1, 1-limit,
+                      -2147483648, 2147483647]
+            inputs += [rng.randint(-2147483648, 2147483647) for _ in range(60)]
+            for body in ('if(r==0)return 1;return 0;', 'if(r!=0)return 1;return 0;',
+                         'if(r==0)return 1;return r;'):
+                source = 'int main(){int x=getint();int r=x%' + str(d) + ';' + body + '}'
+                base = compile_program(source, '-asm')
+                opt = compile_program(source, '-asm', '-opt')
+                for x in inputs:
+                    with self.subTest(d=d, x=x, body=body):
+                        self.assertEqual(execute(opt, (x,)), execute(base, (x,)))
+
+    def test_fixed_tail_count_and_phi_chain(self):
+        for n in (4, 7, 8, 24):
+            source = """int f(int n,int a,int b){
+                if(n<=0)return a;
+                return f(n-1,b,(a+3*b+n)%10007);
+            }
+            int main(){return f(N,getint(),19);}""".replace('N',str(n))
+            base = compile_program(source, '-asm')
+            opt = compile_program(source, '-asm', '-opt')
+            for x in (0, 703, -19, 2147483647):
+                self.assertEqual(execute(opt, (x,)), execute(base, (x,)))
+
     def test_constants_and_local_promotion(self):
         source = 'int main() { int x = 2 + 3; int y = x * 4; return y; }'
         original = compile_program(source, '-ir')

@@ -309,6 +309,43 @@ class Backend {
         }
         throw std::runtime_error("unsupported IR instruction in " + function_name + ": " + ins.opcode);
     }
+    // 物理位置相同的 Phi 输入不用搬运。对于 a<-b, c<-a 这样的依赖，
+    // 先写不再被读取的 c。若剩下的是环，仍交给 emitCopies 暂存。
+    void simplifyCopies() {
+        auto location = [&](const std::string& value) {
+            return regs.count(value) ? regs.at(value) : value;
+        };
+        for (auto it = phi_edges.begin(); it != phi_edges.end();) {
+            auto& copies = it->second.copies;
+            std::map<std::string, int> readers;
+            std::map<std::string, PhiCopy> pending;
+            for (const auto& copy : copies) {
+                auto from = location(copy.source), to = location(copy.destination);
+                if (from == to) continue;
+                ++readers[from];
+                pending.emplace(to, copy);
+            }
+            if (pending.empty()) {
+                it = phi_edges.erase(it);
+                continue;
+            }
+            copies.clear();
+            std::vector<std::string> ready;
+            for (const auto& item : pending)
+                if (!readers[item.first]) ready.push_back(item.first);
+            while (!ready.empty()) {
+                auto dest = ready.back();
+                ready.pop_back();
+                copies.push_back(pending.at(dest));
+                pending.erase(dest);
+                auto src = location(copies.back().source);
+                if (--readers[src] == 0 && pending.count(src)) ready.push_back(src);
+            }
+            for (const auto& item : pending) copies.push_back(item.second);
+            ++it;
+        }
+    }
+
     // 顺序复制时，前面的写入不能破坏后面仍要读取的值。
     bool needsStaging(const Edge& edge) const {
         std::set<std::string> written;
@@ -591,6 +628,7 @@ class Backend {
                 for (const auto& copy : edge.second.copies)
                     allocator.phiInput(edge.second.predecessor, copy.source, copy.destination);
             regs = allocator.allocate(cfg_predecessors, addresses);
+            simplifyCopies();
 
             // 重新紧凑排列栈帧，只给局部地址、溢出值和用过的 s 寄存器留空间。
             next_slot = 0;

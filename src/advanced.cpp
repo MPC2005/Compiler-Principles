@@ -1,6 +1,7 @@
 #include "advanced.h"
 #include "optimizer_util.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <map>
@@ -19,11 +20,9 @@ using detail::resolve;
 using detail::substitute;
 const std::regex valueRx(R"(%[A-Za-z0-9_.$]+)");
 const std::regex labelRx(R"(label %([A-Za-z0-9_.$]+))");
-// LICM is deliberately restricted to operations that cannot trap or observe
-// memory.  In particular, division/remainder must stay in the loop unless a
-// later pass proves their safety; hoisting them would make a zero-trip loop
-// execute a division by zero.
-const std::regex pureRx(R"(^(add|sub|mul|icmp|zext|sext|trunc|shl|lshr|ashr|and|or|xor) .+$)");
+// 取余延后到循环展开之后才降低。正整数常量除数排除了除零和 INT_MIN % -1，
+// 因而在此之前也能安全地复用结果、移到循环外。
+const std::regex pureRx(R"(^((add|sub|mul|icmp|zext|sext|trunc|shl|lshr|ashr|and|or|xor) .+|srem i32 [^,]+, [1-9][0-9]*)$)");
 const std::regex callRx(R"(^call (i32|void) @([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$)");
 const std::regex mulRx(R"(^mul i32 ([^,]+), ([^,]+)$)");
 const std::regex commutativeRx(R"(^(add|mul) i32 ([^,]+), ([^,]+)$)");
@@ -64,6 +63,31 @@ std::string fresh(std::set<std::string>& names, int& counter) {
 bool cse(FunctionIR& fn) {
     if (fn.blocks.empty()) return false;
     Graph g(fn); Map aliases; bool changed = false;
+    // 两个分支都计算同一表达式时，只在分叉前计算一次。
+    // 两个块都只有这一个前驱，且 SSA 操作数完全相同，因此输入在分叉前已可用。
+    // 接下来的支配树遍历会同时消除另一分支和汇合点的重复计算。
+    for (size_t b = 0; b < fn.blocks.size(); ++b) {
+        if (g.succ[b].size() != 2) continue;
+        int left = *g.succ[b].begin(), right = *g.succ[b].rbegin();
+        if (!left || !right || g.pred[left].size() != 1 || g.pred[right].size() != 1) continue;
+        std::set<std::string> keys;
+        for (const auto& ins : fn.blocks[right]->instructions)
+            if (!ins.result.empty() && std::regex_match(ins.opcode, pureRx))
+                keys.insert(expressionKey(ins.opcode));
+        auto& arm = fn.blocks[left]->instructions;
+        auto& parent = fn.blocks[b]->instructions;
+        for (auto it = arm.begin(); it != arm.end();) {
+            if (!keys.erase(expressionKey(it->opcode))) { ++it; continue; }
+            // 保持块尾的比较与跳转相邻。若操作数来自比较链则放在跳转前。
+            size_t pos = parent.size()-1;
+            while (pos && (parent[pos-1].opcode.find("icmp ") == 0 ||
+                           parent[pos-1].opcode.find("zext ") == 0) &&
+                   it->opcode.find(parent[pos-1].result) == std::string::npos) --pos;
+            parent.insert(parent.begin()+pos, *it);
+            it = arm.erase(it);
+            changed = true;
+        }
+    }
     std::function<void(int, Map)> visit = [&](int b, Map exprs) {
         std::vector<Instruction> keep;
         for (auto ins : fn.blocks[b]->instructions) {
@@ -165,10 +189,19 @@ bool licm(FunctionIR& fn) {
     }
     return changed;
 }
+// 奇数 d 在 32 位整数环中有乘法逆元。每轮令 d*inv 的低位
+// 等于 1 的位数翻倍，5 轮后低 32 位为 1。无符号运算允许回绕。
+long long inverseOdd(uint32_t d) {
+    uint32_t inv = 1;
+    for (int i = 0; i < 5; ++i) inv *= 2u - d * inv;
+    return inv <= INT32_MAX ? inv : inv - 4294967296LL;
+}
+
 bool strength(FunctionIR& fn, bool finish = false) {
     // 如果余数只用于判断是否整除，就不需要计算负余数的符号。
     std::set<std::string> needsExactValue;
-    static const std::regex zeroTest(R"(^icmp (eq|ne) i32 %[^,]+, 0$)");
+    static const std::regex zeroTest(R"(^icmp (eq|ne) i32 (%[^,]+), 0$)");
+    Map divisibility;
     for (const auto& block : fn.blocks) {
         for (const auto& ins : block->instructions) {
             if (std::regex_match(ins.opcode, zeroTest)) continue;
@@ -239,6 +272,18 @@ bool strength(FunctionIR& fn, bool finish = false) {
                     }
                     changed = true;
                 } else if (d != 0 && d != 1 && d != -1 && d >= -2147483648LL && d <= 2147483647LL) {
+                    if (operation == "srem" && d > 1 && d % 2 && !needsExactValue.count(ins.result)) {
+                        // x 是 d 的倍数，等价于 x*inv 落在合法商的区间 [-q,q]。
+                        // 将区间平移到 INT_MIN 开始，只需一次有符号比较。
+                        long long q = INT32_MAX / d;
+                        auto product = fresh(names, counter);
+                        out.push_back({product, "mul i32 " + x + ", " + std::to_string(inverseOdd(d))});
+                        ins.opcode = "add i32 " + product + ", " + std::to_string(q + INT32_MIN);
+                        divisibility[ins.result] = std::to_string(2*q + INT32_MIN + 1);
+                        out.push_back(ins);
+                        changed = true;
+                        continue;
+                    }
                     // 先保留取余的语义，循环展开合并之后再用乘法替代除法。
                     if (!finish && operation == "srem" && d > 1) {
                         out.push_back(ins);
@@ -279,6 +324,12 @@ bool strength(FunctionIR& fn, bool finish = false) {
             out.push_back(ins);
         }
         block->instructions.swap(out);
+    }
+    if (!divisibility.empty()) for (auto& block : fn.blocks) for (auto& ins : block->instructions) {
+        std::smatch m;
+        if (!std::regex_match(ins.opcode, m, zeroTest) || !divisibility.count(m[2])) continue;
+        std::string pred = m[1] == "eq" ? "slt" : "sge";
+        ins.opcode = "icmp " + pred + " i32 " + m[2].str() + ", " + divisibility.at(m[2]);
     }
     return changed;
 }
@@ -715,12 +766,8 @@ void unrollFour(BasicBlock& before, BasicBlock& head, BasicBlock& body, Function
     if (h.size() < 6 || h.size() > 9 || code.size() < 3 || code.size() > 36) return;
     if (before.instructions.back().opcode != "br label %" + head.name ||
         code.back().opcode != "br label %" + head.name) return;
-    for (size_t i = 0; i+1 < code.size(); ++i) {
-        if (std::regex_match(code[i].opcode, pureRx)) continue;
-        std::smatch rem;
-        if (!std::regex_match(code[i].opcode, rem, divRx) ||
-            rem[1] != "srem" || std::stoll(rem[3]) <= 1) return;
-    }
+    for (size_t i = 0; i+1 < code.size(); ++i)
+        if (!std::regex_match(code[i].opcode, pureRx)) return;
 
     size_t count = h.size()-4;
     static const std::regex compare(R"(^icmp (slt|sle|sgt|sge|eq|ne) i32 (%[^,]+), ([^ ]+)$)");
@@ -816,6 +863,10 @@ void unrollFour(BasicBlock& before, BasicBlock& head, BasicBlock& body, Function
     auto expanded = code;
     if (down) combineRecurrence(expanded, values, index, increment, before, limit, names, counter);
     const bool combined = down && limit != "3";
+    // 固定执行 4 的倍数次且没有动态回退时，倒计数一定恰好到 0。
+    const bool exactDown = down && !combined && start[0] != '%' &&
+                           std::stoll(start) >= 0 && std::stoll(start) % 4 == 0;
+    if (exactDown) limit = "0";
     before.instructions.push_back({"", "br label %" + test->name});
 
     Map first;
@@ -862,8 +913,10 @@ void unrollFour(BasicBlock& before, BasicBlock& head, BasicBlock& body, Function
     tail.insert(tail.end(), h.begin()+count, h.end());
     h.swap(tail);
     // 已知正上限恰好是 4 的倍数时没有尾部迭代，直接走原来的退出边。
-    if (fixed && onTrue && limit == bound) {
-        const std::string exit = h.back().opcode.substr(h.back().opcode.rfind("label %"));
+    if ((fixed && onTrue && limit == bound) || exactDown) {
+        const auto& br = h.back().opcode;
+        const std::string exit = onTrue ? br.substr(br.rfind("label %"))
+            : br.substr(br.find("label %"), br.rfind(", label %") - br.find("label %"));
         h.back().opcode = "br " + exit;
     }
     fn.blocks.push_back(test);

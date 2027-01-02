@@ -20,18 +20,23 @@ class RegisterAllocator {
     };
     std::map<std::string, Block> blocks;
     std::map<std::string, Interval> ranges;
+    // 线性扫描用整个区间。合并 Phi 时再按块检查，避免把互斥分支当成同时活跃。
+    std::map<std::string, std::map<int, Interval>> pieces;
     std::set<int> calls;
     std::map<std::string, Values> partners;
     int position = 0;
 
-    void touch(const std::string& name, int point) {
+    void touch(const std::string& name, int point, int blockStart) {
         auto& range = ranges.emplace(name, Interval{name, point, point}).first->second;
         range.first = std::min(range.first, point);
         range.last = std::max(range.last, point);
+        auto& part = pieces[name].emplace(blockStart, Interval{name, point, point}).first->second;
+        part.first = std::min(part.first, point);
+        part.last = std::max(part.last, point);
     }
 
 public:
-    void argument(const std::string& name) { touch(name, 0); }
+    void argument(const std::string& name) { touch(name, 0, 0); }
 
     void instruction(const std::string& label, const std::string& result,
                      const std::vector<std::string>& tokens) {
@@ -49,12 +54,12 @@ public:
                 const auto& value = tokens[i];
                 if (value[0] != '%' || tokens[i-1] == "label") continue;
                 if (!block.def.count(value)) block.use.insert(value);
-                touch(value, position - 1);
+                touch(value, position - 1, block.first);
             }
         }
         if (!result.empty()) {
             block.def.insert(result);
-            touch(result, phi ? block.first : position);
+            touch(result, phi ? block.first : position, block.first);
         }
     }
 
@@ -88,8 +93,8 @@ public:
         }
         for (const auto& entry : blocks) {
             const Block& b = entry.second;
-            for (const auto& v : b.liveIn) touch(v, b.first);
-            for (const auto& v : b.liveOut) touch(v, b.last);
+            for (const auto& v : b.liveIn) touch(v, b.first, b.first);
+            for (const auto& v : b.liveOut) touch(v, b.last, b.first);
         }
 
         std::vector<Interval> order;
@@ -132,6 +137,44 @@ public:
                 assigned.erase(busy.at(chosen).name);
             assigned[value.name] = chosen;
             busy[chosen] = value;
+        }
+        // 只调整已经分到寄存器的值。按起点存储每个寄存器被占用的闭区间。
+        std::map<std::string, std::map<int, int>> occupied;
+        for (const auto& item : assigned)
+            for (const auto& part : pieces.at(item.first))
+                occupied[item.second][part.second.first] = part.second.last;
+
+        for (const auto& item : partners) {
+            const auto& name = item.first;
+            if (!assigned.count(name)) continue;
+            auto& reg = assigned.at(name);
+            Values candidates;
+            for (const auto& partner : item.second)
+                if (assigned.count(partner)) candidates.insert(assigned.at(partner));
+            if (candidates.count(reg)) continue; // 不拆散已经合并的复制
+            const auto& range = ranges.at(name);
+            auto call = calls.upper_bound(range.first);
+            bool crossesCall = call != calls.end() && *call < range.last;
+            for (const auto& target : candidates) {
+                if (crossesCall && target[0] == 't') continue;
+                auto& used = occupied[target];
+                bool conflict = false;
+                for (const auto& part : pieces.at(name)) {
+                    // 起点不晚于当前片段末尾的最后一个区间，是否与当前片段相交？
+                    auto it = used.upper_bound(part.second.last);
+                    if (it != used.begin() && (--it)->second >= part.second.first) {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (conflict) continue;
+                for (const auto& part : pieces.at(name)) {
+                    occupied[reg].erase(part.second.first);
+                    used[part.second.first] = part.second.last;
+                }
+                reg = target;
+                break;
+            }
         }
         return assigned;
     }
